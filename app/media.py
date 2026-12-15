@@ -373,6 +373,12 @@ def _resolve_direct_audio_stream_sync(source_url: str) -> tuple[str, dict[str, s
     if "entries" in info and info["entries"]:
         info = info["entries"][0]
 
+    # Validate duration, live-stream, and filesize limits before caching or downloading.
+    try:
+        _make_limit_filter(MAX_AUDIO_DURATION_SEC, MAX_AUDIO_SIZE_MB, "audio")(info)
+    except ValueError as exc:
+        return "__REJECTED__", {"reason": str(exc)}
+
     stream_url = info.get("url") or ""
     protocol = str(info.get("protocol") or "")
     if stream_url.startswith("http") and protocol in ("https", "http"):
@@ -465,6 +471,9 @@ async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitra
     if not cached:
         return None
     stream_url, headers = cached
+    if stream_url == "__REJECTED__":
+        raise ValueError(headers.get("reason") or "Трек превышает лимит сервера.")
+
     raw_path = tmp_dir / "raw_audio"
     mp3_path = tmp_dir / "track.mp3"
     max_bytes = MAX_AUDIO_SIZE_MB * 1024 * 1024
@@ -474,6 +483,11 @@ async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitra
                 if resp.status_code != 200:
                     _AUDIO_STREAM_CACHE.pop(source_url, None)
                     return None
+                cl = resp.headers.get("content-length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    raise ValueError(
+                        f"Файл превышает лимит сервера ({_format_limit_size(MAX_AUDIO_SIZE_MB)})."
+                    )
                 written = 0
                 with raw_path.open("wb") as fh:
                     async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):

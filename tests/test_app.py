@@ -358,6 +358,25 @@ def test_server_safety_limits_reject_huge_media():
     assert resp.status_code == 400
     assert "слишком длинный" in resp.json()["detail"]
 
+    # Cached prefetch rejection blocks immediately even when client omits duration (YouTube oEmbed)
+    from app.media import _store_cached_stream
+
+    _store_cached_stream(
+        "https://www.youtube.com/watch?v=HRbW75fYLvo",
+        "__REJECTED__",
+        {"reason": "Трек слишком длинный (лимит сервера — 30 мин)."},
+    )
+    resp2 = client.post(
+        "/api/download/mp3",
+        data={
+            "url": "https://www.youtube.com/watch?v=HRbW75fYLvo",
+            "title": "майнкрафт летс плей серия 1",
+            "artist": "kriper2004",
+        },
+    )
+    assert resp2.status_code == 400
+    assert "слишком длинный" in resp2.json()["detail"]
+
 
 
 
