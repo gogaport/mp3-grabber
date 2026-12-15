@@ -1,60 +1,85 @@
 # MP3 Grabber
 
-Сервер и веб-интерфейс для скачивания музыки в **MP3 (до 320 kbps)** с обложкой и корректными **ID3v2.3-тегами** (`Исполнитель – Название`), выгрузки публичных альбомов/плейлистов в **ZIP**, а также скачивания видео с **YouTube в MP4** (до Full HD, 2K и 4K).
+Веб-сервис для скачивания музыки в **MP3 (до 320 kbps)** с обложками и корректными **ID3v2.3-тегами**, выгрузки публичных альбомов и плейлистов в **ZIP**, а также скачивания видео с **YouTube в MP4** (до 4K).
+
+**Онлайн-версия:** https://grabber.gogaportwine.online
 
 ## Возможности
 
-- **Треки по ссылке → MP3**: Spotify, Яндекс Музыка, YouTube Music, SoundCloud, Apple Music, Deezer (и другие площадки через `yt-dlp`).
-- **Поиск по тексту (`Исполнитель – Название`)**: можно ввести название прямо в поле ссылки — поиск идёт по цепочке **Deezer → Apple Music → SoundCloud** (включая нерелизнутые демки на SoundCloud).
-- **Альбомы и плейлисты → ZIP**: вставьте ссылку на открытый альбом или плейлист (Spotify, YouTube Music, SoundCloud, Deezer, Apple Music, Яндекс Музыка), выберите нужные треки и скачайте одним ZIP-архивом с тегами и обложками (до 50 треков за раз).
-- **Видео → MP4**: YouTube (`360p`, `480p`, `720p`, **1080p Full HD**, **1440p 2K**, **2160p 4K**, включая 21:9 и Shorts).
-- **Точный подбор аудио**: для метаданных без прямого потока используется связка **Song.link (Odesli)** по ISRC + проверка совпадения исполнителя, названия и длительности на YouTube/SoundCloud.
+- **Музыка → MP3 (128–320 kbps)** — автоматическое заполнение ID3v2.3 (UTF-16): `Исполнитель`, `Название`, `Альбом`, квадратная обложка 1:1 (600×600 JPEG) и имя файла `Исполнитель – Название.mp3`.
+- **Редактор перед скачиванием** — можно изменить теги или загрузить свою обложку.
+- **Поиск по названию** — достаточно ввести `Исполнитель – Название` вместо ссылки (поиск идёт по цепочке Deezer → Apple Music → SoundCloud, включая анрелизы и демки).
+- **Альбомы и плейлисты → ZIP** — пакетная выгрузка открытых альбомов и плейлистов одним архивом (до 50 треков за раз) с выбором отдельных треков.
+- **YouTube → MP4** — выбор качества от `360p` до `1080p Full HD`, `1440p 2K` и `2160p 4K` (включая 21:9 и Shorts).
 
-### Что записывается в MP3
+## Поддерживаемые сервисы
 
-- `ID3v2.3` (UTF-16) — стабильно читается плеерами, мобильными ОС и мессенджерами.
-- `TPE1` / `TPE2` (исполнители), `TIT2` (название), `TALB` (альбом).
-- `APIC` (обложка Front Cover, центрируется и обрезается в квадрат 1:1 JPEG до 600×600).
-- Имя файла: `Исполнитель – Название.mp3`.
-- Перед скачиванием можно отредактировать теги, выбрать битрейт (128 / 192 / 256 / 320 kbps) и загрузить свою обложку.
+| Площадка | Треки (MP3) | Альбомы / плейлисты (ZIP) | Видео (MP4) |
+| --- | :---: | :---: | :---: |
+| Spotify | ✓ | ✓ | — |
+| YouTube Music | ✓ | ✓ | — |
+| SoundCloud | ✓ | ✓ | — |
+| Яндекс Музыка* | ✓ | ✓ | — |
+| Apple Music | ✓ | Альбомы | — |
+| Deezer | ✓ | ✓ | — |
+| YouTube | ✓ | ✓ | ✓ (до 4K) |
 
-## Деплой
+*\*Для серверов за пределами РФ/СНГ Яндекс Музыка может ограничивать доступ по региону — в таком случае помогает поиск по названию или переменная `YANDEX_PROXY`.*
 
-**GitHub Pages** хостит только статику (HTML/CSS/JS) и не запускает `Python`, `yt-dlp`, `deno` и `ffmpeg`. Проект работает в двух вариантах:
+## Стек
 
-1. **Один сервер (Docker / Render / Railway / VPS)**
-   Контейнер из [`Dockerfile`](Dockerfile) (или [`render.yaml`](render.yaml)) запускает FastAPI, который сам раздаёт и API, и интерфейс из папки `docs/`.
-2. **Фронтенд на GitHub Pages + бэкенд отдельно**
-   - Включите **Settings → Pages → Branch: `main`, Folder: `/docs`**.
-   - Разверните бэкенд через Docker / Render и укажите его URL в [`docs/config.js`](docs/config.js) (`window.MP3_GRABBER_API_BASE`) или через кнопку **«Сервер»** в интерфейсе.
+- **Backend:** Python 3.12, FastAPI, `yt-dlp[default,deno]`, `ffmpeg`, `mutagen`, `Pillow`, `httpx`
+- **Frontend:** Vanilla HTML/CSS/JS (встроенная сборка UTF-8 ZIP в браузере без сторонних зависимостей)
 
-## Быстрый запуск локально
+## Запуск у себя
 
-Требуется Python 3.10+ и `ffmpeg` (`deno` ставится автоматически вместе с `yt-dlp[default,deno]`).
+### Docker (рекомендуется)
+
+```bash
+git clone https://github.com/gogaport/mp3-grabber.git
+cd mp3-grabber
+cp .env.example .env
+docker compose up -d --build
+```
+
+Интерфейс и API будут доступны на `http://localhost:8000`.
+
+### Локально
+
+Требуются Python 3.10+ и установленный `ffmpeg`:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Откройте `http://localhost:8000`. Проверка тестами: `python -m pytest`.
-
-## Запуск через Docker
+Запуск тестов:
 
 ```bash
-docker compose up -d --build
+python -m pytest
 ```
 
-## Настройки (`.env`)
+## Переменные окружения
 
-Из коробки сервис работает **без ключей**. Все переменные в [`.env.example`](.env.example) опциональны:
+Все настройки в [`.env.example`](.env.example) опциональны — базовый функционал работает без ключей.
 
-- `YT_COOKIES_FILE` / `YT_COOKIES_CONTENT` / `YT_COOKIES_BASE64` — cookies YouTube (формат Netscape) для обхода проверки бота на облачных IP и доступа к 2K/4K. На Render достаточно загрузить Secret File с именем `cookies.txt` — он подхватывается автоматически из `/etc/secrets/cookies.txt`.
-- `YANDEX_PROXY` — HTTP или SOCKS5 прокси с RU/СНГ IP (например `socks5://user:pass@host:1080`) для ссылок Яндекс Музыки на зарубежных серверах. Без него ссылки ЯМ могут блокироваться по гео, но любой трек можно найти текстом (`Исполнитель – Название`).
-- `YANDEX_MUSIC_TOKEN` — OAuth-токен Яндекс Музыки для прямого скачивания MP3 с Яндекса.
-- `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` — опциональные ключи Spotify API (без них работает встроенный парсер).
-- `CORS_ORIGINS` — разрешённые домены для CORS (по умолчанию `*`).
-- Лимиты сервера (защита от стримов и гигантских файлов): `MAX_AUDIO_DURATION_SEC` (`1800`), `MAX_AUDIO_SIZE_MB` (`150`), `MAX_VIDEO_DURATION_SEC` (`7200`), `MAX_VIDEO_SIZE_MB` (`1500`), `MAX_CONCURRENT_DOWNLOADS` (`2`), `MAX_PLAYLIST_TRACKS` (`50`).
+| Переменная | Назначение |
+| --- | --- |
+| `YT_COOKIES_FILE` / `YT_COOKIES_CONTENT` / `YT_COOKIES_BASE64` | Cookies YouTube (формат Netscape) для обхода антибота на облачных IP и доступа к 2K/4K |
+| `YANDEX_PROXY` | HTTP/SOCKS5 прокси (RU/СНГ) для запросов к Яндекс Музыке |
+| `YANDEX_MUSIC_TOKEN` | OAuth-токен Яндекс Музыки для прямого скачивания MP3 |
+| `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | Опциональные ключи Spotify API |
+| `CORS_ORIGINS` | Разрешённые домены для CORS (по умолчанию `*`) |
+| `MAX_AUDIO_DURATION_SEC`, `MAX_AUDIO_SIZE_MB` | Лимиты аудио (`1800` сек / `150` МБ) |
+| `MAX_VIDEO_DURATION_SEC`, `MAX_VIDEO_SIZE_MB` | Лимиты видео (`7200` сек / `1500` МБ) |
+| `MAX_CONCURRENT_DOWNLOADS`, `MAX_PLAYLIST_TRACKS` | Ограничение параллельных загрузок (`2`) и треков в плейлисте (`50`) |
+
+## HTTP API
+
+- `GET /api/health` — статус сервера и доступных компонентов (`ffmpeg`, `deno`, `yt_cookies`, `yandex_proxy`).
+- `POST /api/inspect` — разбор ссылки (трек / альбом / плейлист / видео) или текстового запроса.
+- `POST /api/download/mp3` — скачивание и тегирование MP3 (с опциональной пользовательской обложкой).
+- `POST /api/download/mp4` — скачивание видео с YouTube в выбранном качестве.
