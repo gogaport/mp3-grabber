@@ -63,7 +63,7 @@
               name="url"
               autocomplete="off"
               spellcheck="false"
-              placeholder="Вставьте ссылку на трек (Spotify, Яндекс Музыка, YouTube Music, SoundCloud)..."
+              placeholder="Ссылка на трек, альбом или плейлист (Spotify, Яндекс Музыка, YouTube Music, SoundCloud)..."
               aria-label="Ссылка на трек или видео"
               required
             />
@@ -180,6 +180,55 @@
           </div>
           <div id="audioStatus" class="status-line hidden" role="status"></div>
         </form>
+      </section>
+
+      <!-- ALBUM / PLAYLIST BATCH DOWNLOAD -->
+      <section id="collectionResult" class="panel result-panel hidden" aria-label="Выгрузка альбома или плейлиста">
+        <div class="col-header">
+          <div class="col-cover-wrap">
+            <img id="colCoverImg" class="col-cover hidden" alt="Обложка альбома или плейлиста" />
+            <div id="colCoverFallback" class="col-cover-fallback" aria-hidden="true">♪</div>
+          </div>
+          <div class="col-info">
+            <div class="col-badges">
+              <span id="colTypeBadge" class="meta-pill">Плейлист</span>
+              <span id="colCountLabel" class="col-count">0 треков</span>
+            </div>
+            <h2 id="colTitle">Название плейлиста</h2>
+            <p id="colSubtitle" class="col-subtitle"></p>
+          </div>
+        </div>
+
+        <div id="colTruncatedNote" class="col-note hidden"></div>
+
+        <div class="col-toolbar">
+          <label class="col-select-all">
+            <input type="checkbox" id="colSelectAll" checked />
+            <span>Выбрать все</span>
+          </label>
+          <div class="col-toolbar-right">
+            <select id="colBitrateSelect" class="col-bitrate" aria-label="Битрейт MP3">
+              <option value="320" selected>320 kbps</option>
+              <option value="256">256 kbps</option>
+              <option value="192">192 kbps</option>
+            </select>
+            <button type="button" id="colCancelBtn" class="btn-ghost btn-sm hidden">Остановить</button>
+            <button type="button" id="colDownloadZipBtn" class="btn-primary">
+              <span class="btn-label">Скачать ZIP</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+
+        <div id="colProgressWrap" class="col-progress hidden">
+          <div class="col-progress-track">
+            <div id="colProgressFill" class="col-progress-fill"></div>
+          </div>
+          <div id="colProgressText" class="col-progress-text">Подготовка...</div>
+        </div>
+
+        <div id="colTrackList" class="col-track-list" role="list"></div>
+        <div id="colStatus" class="status-line hidden" role="status"></div>
       </section>
 
       <!-- VIDEO PREVIEW + QUALITY PICKER -->

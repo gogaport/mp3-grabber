@@ -6,7 +6,7 @@ import html
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -69,6 +69,9 @@ VIDEO_QUALITY_TIERS = [
 ]
 
 
+MAX_PLAYLIST_TRACKS = max(1, int(os.getenv("MAX_PLAYLIST_TRACKS", "50")))
+
+
 @dataclass
 class TrackMetadata:
     service: str
@@ -80,6 +83,25 @@ class TrackMetadata:
     cover_url: str = ""
     source_url: str = ""
     track_id: str = ""
+    kind: str = "track"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CollectionMetadata:
+    service: str
+    service_label: str
+    collection_type: str  # "album" | "playlist"
+    title: str
+    subtitle: str = ""
+    cover_url: str = ""
+    source_url: str = ""
+    total_count: int = 0
+    truncated: bool = False
+    tracks: list[TrackMetadata] = field(default_factory=list)
+    kind: str = "collection"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -794,9 +816,466 @@ def _extract_ytdlp_audio_sync(url: str, service: str) -> TrackMetadata:
     )
 
 
-async def inspect_audio_url(raw_url: str) -> TrackMetadata:
+def is_collection_url(url: str, service: str) -> str | None:
+    """Detect whether a URL points to a public album or playlist rather than a single track."""
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    qs = parse_qs(parsed.query)
+
+    if service == "spotify":
+        if re.search(r"/album/[A-Za-z0-9]+", path):
+            return "album"
+        if re.search(r"/playlist/[A-Za-z0-9]+", path):
+            return "playlist"
+    elif service == "yandex":
+        if re.search(r"/album/\d+", path) and not re.search(r"/track/\d+", path):
+            return "album"
+        if re.search(r"/users/[^/]+/playlists/\d+", path) or re.search(r"/playlists/[A-Za-z0-9._-]+", path):
+            return "playlist"
+    elif service in ("youtube", "youtube_music"):
+        if path.rstrip("/") == "/playlist" and qs.get("list") and not qs.get("v"):
+            return "playlist"
+        if re.search(r"/browse/MPREb_", path):
+            return "album"
+        if re.search(r"/browse/VL", path):
+            return "playlist"
+    elif service == "soundcloud":
+        if "/sets/" in path:
+            return "playlist"
+    elif service == "deezer":
+        if re.search(r"/album/\d+", path):
+            return "album"
+        if re.search(r"/playlist/\d+", path):
+            return "playlist"
+    elif service == "apple_music":
+        if "/album/" in path and not qs.get("i"):
+            return "album"
+    return None
+
+
+def _parse_spotify_embed_collection(
+    payload: dict[str, Any], collection_type: str, canonical_url: str
+) -> CollectionMetadata | None:
+    entity = (
+        payload.get("props", {})
+        .get("pageProps", {})
+        .get("state", {})
+        .get("data", {})
+        .get("entity", {})
+    )
+    raw_tracks = entity.get("trackList") or []
+    if not raw_tracks:
+        return None
+
+    col_title = (entity.get("name") or entity.get("title") or "").strip() or "Spotify"
+    col_sub = (entity.get("subtitle") or "").replace("\xa0", " ").strip()
+    images = (
+        entity.get("visualIdentity", {}).get("image")
+        or entity.get("coverArt", {}).get("sources")
+        or []
+    )
+    cover_url = ""
+    if images:
+        best = max(images, key=lambda item: item.get("maxWidth") or item.get("width") or 0)
+        cover_url = best.get("url", "")
+
+    tracks: list[TrackMetadata] = []
+    for item in raw_tracks[:MAX_PLAYLIST_TRACKS]:
+        title = (item.get("title") or item.get("name") or "").strip()
+        if not title:
+            continue
+        artist = (item.get("subtitle") or col_sub or "").replace("\xa0", " ").strip()
+        uri = str(item.get("uri") or "")
+        tid = uri.split(":")[-1] if uri.startswith("spotify:track:") else ""
+        src_url = f"https://open.spotify.com/track/{tid}" if tid else canonical_url
+        dur_ms = item.get("duration")
+        tracks.append(
+            TrackMetadata(
+                service="spotify",
+                service_label=SERVICE_LABELS["spotify"],
+                title=title,
+                artist=artist,
+                album=col_title if collection_type == "album" else "",
+                duration=round(dur_ms / 1000) if dur_ms else None,
+                # For albums every track shares the album cover; for playlists each track resolves its own cover on download.
+                cover_url=cover_url if collection_type == "album" else "",
+                source_url=src_url,
+                track_id=tid,
+            )
+        )
+
+    if not tracks:
+        return None
+
+    return CollectionMetadata(
+        service="spotify",
+        service_label=SERVICE_LABELS["spotify"],
+        collection_type=collection_type,
+        title=col_title,
+        subtitle=col_sub,
+        cover_url=cover_url,
+        source_url=canonical_url,
+        total_count=len(raw_tracks),
+        truncated=len(raw_tracks) > MAX_PLAYLIST_TRACKS,
+        tracks=tracks,
+    )
+
+
+async def fetch_spotify_collection(url: str, collection_type: str) -> CollectionMetadata:
+    m = re.search(rf"/{collection_type}/([A-Za-z0-9]+)", url)
+    if not m:
+        raise ValueError("Не удалось определить ID альбома или плейлиста Spotify.")
+    col_id = m.group(1)
+    canonical_url = f"https://open.spotify.com/{collection_type}/{col_id}"
+
+    async with httpx.AsyncClient(
+        timeout=15.0,
+        headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
+        follow_redirects=True,
+    ) as client:
+        embed_resp = await client.get(f"https://open.spotify.com/embed/{collection_type}/{col_id}")
+        if embed_resp.status_code == 200:
+            next_data_match = re.search(
+                r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+                embed_resp.text,
+                re.DOTALL,
+            )
+            if next_data_match:
+                try:
+                    payload = json.loads(next_data_match.group(1))
+                    col = _parse_spotify_embed_collection(payload, collection_type, canonical_url)
+                    if col:
+                        return col
+                except Exception:
+                    pass
+
+    raise ValueError(
+        "Не удалось загрузить треки из Spotify. Убедитесь, что альбом или плейлист открытый (публичный)."
+    )
+
+
+def _parse_yandex_collection_data(
+    data: dict[str, Any], collection_type: str, canonical_url: str
+) -> CollectionMetadata | None:
+    col_title = (data.get("title") or "").strip() or "Яндекс Музыка"
+    cover_uri = data.get("coverUri") or data.get("ogImage") or (data.get("cover") or {}).get("uri") or ""
+    col_cover = _format_yandex_cover(cover_uri)
+
+    raw_items: list[dict[str, Any]] = []
+    subtitle = ""
+    if collection_type == "album":
+        subtitle = ", ".join(a.get("name", "").strip() for a in (data.get("artists") or []) if a.get("name"))
+        for vol in data.get("volumes") or []:
+            if isinstance(vol, list):
+                raw_items.extend(vol)
+    else:
+        owner = data.get("owner") or {}
+        subtitle = (owner.get("name") or owner.get("login") or "").strip()
+        for item in data.get("tracks") or []:
+            tr = item.get("track") if isinstance(item, dict) and "track" in item else item
+            if isinstance(tr, dict):
+                raw_items.append(tr)
+
+    tracks: list[TrackMetadata] = []
+    for raw in raw_items[:MAX_PLAYLIST_TRACKS]:
+        tid = str(raw.get("id") or "").strip()
+        albums = raw.get("albums") or []
+        aid = str(albums[0].get("id") or "").strip() if albums else ""
+        t_url = (
+            f"https://music.yandex.ru/album/{aid}/track/{tid}"
+            if aid and tid
+            else (f"https://music.yandex.ru/track/{tid}" if tid else canonical_url)
+        )
+        meta = _parse_yandex_track_obj(raw, t_url, tid)
+        if meta:
+            if not meta.cover_url:
+                meta.cover_url = col_cover
+            if not meta.album and collection_type == "album":
+                meta.album = col_title
+            tracks.append(meta)
+
+    if not tracks:
+        return None
+
+    return CollectionMetadata(
+        service="yandex",
+        service_label=SERVICE_LABELS["yandex"],
+        collection_type=collection_type,
+        title=col_title,
+        subtitle=subtitle,
+        cover_url=col_cover,
+        source_url=canonical_url,
+        total_count=len(raw_items),
+        truncated=len(raw_items) > MAX_PLAYLIST_TRACKS,
+        tracks=tracks,
+    )
+
+
+async def fetch_yandex_collection(url: str, collection_type: str) -> CollectionMetadata:
+    api_headers = {
+        "User-Agent": "Yandex-Music-API",
+        "X-Yandex-Music-Client": "YandexMusicAndroid/24023621",
+        "Accept": "application/json",
+        "Accept-Language": "ru",
+    }
+    token = os.getenv("YANDEX_MUSIC_TOKEN", "").strip()
+    if token:
+        api_headers["Authorization"] = f"OAuth {token}"
+
+    web_headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept-Language": "ru-RU,ru;q=0.9",
+        "Referer": "https://music.yandex.ru/",
+    }
+
+    endpoints: list[tuple[str, dict[str, str], dict[str, str]]] = []
+    canonical_url = url.split("?")[0]
+
+    if collection_type == "album":
+        m = re.search(r"/album/(\d+)", url)
+        if not m:
+            raise ValueError("Не удалось определить ID альбома Яндекс Музыки.")
+        album_id = m.group(1)
+        canonical_url = f"https://music.yandex.ru/album/{album_id}"
+        endpoints.append((f"https://api.music.yandex.net/albums/{album_id}/with-tracks", api_headers, {}))
+        endpoints.append(("https://music.yandex.ru/handlers/album.jsx", web_headers, {"album": album_id}))
+    else:
+        m_user = re.search(r"/users/([^/]+)/playlists/(\d+)", url)
+        m_uuid = re.search(r"/playlists/([A-Za-z0-9._-]+)", url)
+        if m_user:
+            owner, kind = m_user.group(1), m_user.group(2)
+            canonical_url = f"https://music.yandex.ru/users/{owner}/playlists/{kind}"
+            endpoints.append((f"https://api.music.yandex.net/users/{owner}/playlists/{kind}", api_headers, {}))
+            endpoints.append(
+                ("https://music.yandex.ru/handlers/playlist.jsx", web_headers, {"owner": owner, "kinds": kind})
+            )
+        elif m_uuid:
+            uuid = m_uuid.group(1)
+            canonical_url = f"https://music.yandex.ru/playlists/{uuid}"
+            endpoints.append((f"https://api.music.yandex.net/playlist/{uuid}", api_headers, {}))
+        else:
+            raise ValueError("Не удалось определить адрес плейлиста Яндекс Музыки.")
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        for req_url, headers, params in endpoints:
+            try:
+                resp = await client.get(req_url, headers=headers, params=params)
+                if resp.status_code != 200:
+                    continue
+                body = resp.json()
+                data = body.get("result") or body.get("playlist") or body
+                if isinstance(data, dict):
+                    col = _parse_yandex_collection_data(data, collection_type, canonical_url)
+                    if col:
+                        return col
+            except Exception:
+                continue
+
+    raise ValueError(
+        "Не удалось загрузить альбом или плейлист Яндекс Музыки (убедитесь, что он открытый; "
+        "при региональном ограничении поможет YANDEX_MUSIC_TOKEN в Render → Environment)."
+    )
+
+
+async def fetch_deezer_collection(url: str, collection_type: str) -> CollectionMetadata:
+    m = re.search(rf"/{collection_type}/(\d+)", url)
+    if not m:
+        raise ValueError("Не удалось определить ID альбома или плейлиста Deezer.")
+    col_id = m.group(1)
+    canonical_url = f"https://www.deezer.com/{collection_type}/{col_id}"
+
+    async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": BROWSER_UA}) as client:
+        resp = await client.get(f"https://api.deezer.com/{collection_type}/{col_id}")
+        if resp.status_code == 200:
+            data = resp.json()
+            raw_tracks = (data.get("tracks") or {}).get("data") or []
+            col_title = data.get("title") or "Deezer"
+            col_cover = data.get("cover_xl") or data.get("picture_xl") or data.get("cover_big") or ""
+            subtitle = (data.get("artist") or {}).get("name") or (data.get("creator") or {}).get("name") or ""
+            tracks: list[TrackMetadata] = []
+            for item in raw_tracks[:MAX_PLAYLIST_TRACKS]:
+                title = (item.get("title") or "").strip()
+                if not title:
+                    continue
+                artist = (item.get("artist") or {}).get("name") or subtitle
+                t_album = (item.get("album") or {}).get("title") or (col_title if collection_type == "album" else "")
+                t_cover = (item.get("album") or {}).get("cover_xl") or col_cover
+                tid = str(item.get("id") or "")
+                tracks.append(
+                    TrackMetadata(
+                        service="deezer",
+                        service_label=SERVICE_LABELS["deezer"],
+                        title=title,
+                        artist=artist,
+                        album=t_album,
+                        duration=item.get("duration"),
+                        cover_url=t_cover,
+                        source_url=f"https://www.deezer.com/track/{tid}" if tid else canonical_url,
+                        track_id=tid,
+                    )
+                )
+            if tracks:
+                return CollectionMetadata(
+                    service="deezer",
+                    service_label=SERVICE_LABELS["deezer"],
+                    collection_type=collection_type,
+                    title=col_title,
+                    subtitle=subtitle,
+                    cover_url=col_cover,
+                    source_url=canonical_url,
+                    total_count=len(raw_tracks),
+                    truncated=len(raw_tracks) > MAX_PLAYLIST_TRACKS,
+                    tracks=tracks,
+                )
+    raise ValueError("Не удалось загрузить альбом или плейлист Deezer.")
+
+
+async def fetch_apple_music_album(url: str) -> CollectionMetadata:
+    m = re.search(r"/album/[^/]+/(\d+)", urlparse(url).path)
+    if not m:
+        raise ValueError("Нужна ссылка на публичный альбом Apple Music.")
+    album_id = m.group(1)
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://itunes.apple.com/lookup", params={"id": album_id, "entity": "song"})
+        if resp.status_code == 200:
+            results = resp.json().get("results") or []
+            collection_info = next((r for r in results if r.get("wrapperType") == "collection"), {})
+            song_rows = [r for r in results if r.get("wrapperType") == "track"]
+            col_title = collection_info.get("collectionName") or "Apple Music"
+            col_artist = collection_info.get("artistName") or ""
+            col_cover = (collection_info.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+            tracks: list[TrackMetadata] = []
+            for item in song_rows[:MAX_PLAYLIST_TRACKS]:
+                title = (item.get("trackName") or "").strip()
+                if not title:
+                    continue
+                dur_ms = item.get("trackTimeMillis")
+                tid = str(item.get("trackId") or "")
+                tracks.append(
+                    TrackMetadata(
+                        service="apple_music",
+                        service_label=SERVICE_LABELS["apple_music"],
+                        title=title,
+                        artist=item.get("artistName") or col_artist,
+                        album=item.get("collectionName") or col_title,
+                        duration=round(dur_ms / 1000) if dur_ms else None,
+                        cover_url=(item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or col_cover,
+                        source_url=item.get("trackViewUrl") or url,
+                        track_id=tid,
+                    )
+                )
+            if tracks:
+                return CollectionMetadata(
+                    service="apple_music",
+                    service_label=SERVICE_LABELS["apple_music"],
+                    collection_type="album",
+                    title=col_title,
+                    subtitle=col_artist,
+                    cover_url=col_cover,
+                    source_url=url,
+                    total_count=len(song_rows),
+                    truncated=len(song_rows) > MAX_PLAYLIST_TRACKS,
+                    tracks=tracks,
+                )
+    raise ValueError("Не удалось загрузить альбом Apple Music.")
+
+
+def _extract_ytdlp_collection_sync(url: str, service: str, collection_type: str) -> CollectionMetadata:
+    opts = {
+        **_yt_dlp_base_opts(["tv_samsung"]),
+        "noplaylist": False,
+        "extract_flat": "in_playlist",
+        "playlistend": MAX_PLAYLIST_TRACKS + 1,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not info:
+        raise ValueError("Не удалось загрузить плейлист или альбом.")
+
+    raw_entries = [e for e in (info.get("entries") or []) if e]
+    if not raw_entries:
+        raise ValueError("Плейлист пуст или закрыт приватностью.")
+
+    col_title = (info.get("title") or "").strip() or SERVICE_LABELS.get(service, "Плейлист")
+    col_sub = clean_artist_name(str(info.get("uploader") or info.get("channel") or ""))
+    col_cover = _pick_best_thumbnail(info, service)
+    truncated = len(raw_entries) > MAX_PLAYLIST_TRACKS
+    total_count = int(info.get("playlist_count") or len(raw_entries))
+
+    tracks: list[TrackMetadata] = []
+    for entry in raw_entries[:MAX_PLAYLIST_TRACKS]:
+        raw_title = (entry.get("title") or "").strip()
+        if not raw_title or raw_title in ("[Deleted video]", "[Private video]"):
+            continue
+        eid = str(entry.get("id") or "")
+        e_url = entry.get("url") or entry.get("webpage_url") or ""
+        if not str(e_url).startswith("http") and service in ("youtube", "youtube_music") and eid:
+            e_url = f"https://www.youtube.com/watch?v={eid}"
+
+        uploader = clean_artist_name(str(entry.get("uploader") or entry.get("channel") or col_sub))
+        if service in ("soundcloud", "youtube", "other"):
+            artist, title = split_artist_title(raw_title, fallback_artist=uploader)
+        else:
+            artist, title = uploader, clean_track_title(raw_title)
+
+        thumb = _pick_best_thumbnail(entry, service)
+        if not thumb and service in ("youtube", "youtube_music") and eid:
+            thumb = f"https://i.ytimg.com/vi/{eid}/hqdefault.jpg"
+
+        tracks.append(
+            TrackMetadata(
+                service=service,
+                service_label=SERVICE_LABELS.get(service, "Audio"),
+                title=title,
+                artist=artist,
+                album=col_title if collection_type == "album" else "",
+                duration=int(entry["duration"]) if entry.get("duration") else None,
+                cover_url=thumb or col_cover,
+                source_url=str(e_url or url),
+                track_id=eid,
+            )
+        )
+
+    if not tracks:
+        raise ValueError("В плейлисте не найдено доступных треков.")
+
+    return CollectionMetadata(
+        service=service,
+        service_label=SERVICE_LABELS.get(service, "Audio"),
+        collection_type=collection_type,
+        title=col_title,
+        subtitle=col_sub,
+        cover_url=col_cover or tracks[0].cover_url,
+        source_url=info.get("webpage_url") or url,
+        total_count=max(total_count, len(tracks)),
+        truncated=truncated or total_count > MAX_PLAYLIST_TRACKS,
+        tracks=tracks,
+    )
+
+
+async def inspect_audio_url(raw_url: str) -> TrackMetadata | CollectionMetadata:
     url = validate_url(raw_url)
     service = detect_service(url)
+
+    # Resolve shortlinks first so album/playlist links behind spotify.link / deezer.page.link are detected properly.
+    host = (urlparse(url).hostname or "").lower()
+    if host in ("spotify.link", "spoti.fi", "deezer.page.link", "link.deezer.com", "on.soundcloud.com"):
+        async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": BROWSER_UA}, follow_redirects=True) as client:
+            url = await _resolve_redirects(client, url)
+        service = detect_service(url)
+
+    col_type = is_collection_url(url, service)
+    if col_type:
+        if service == "spotify":
+            return await fetch_spotify_collection(url, col_type)
+        if service == "yandex":
+            return await fetch_yandex_collection(url, col_type)
+        if service == "deezer":
+            return await fetch_deezer_collection(url, col_type)
+        if service == "apple_music":
+            return await fetch_apple_music_album(url)
+        return await asyncio.to_thread(_extract_ytdlp_collection_sync, url, service, col_type)
 
     if service == "spotify":
         return await fetch_spotify_metadata(url)

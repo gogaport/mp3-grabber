@@ -400,6 +400,90 @@ def test_cover_upload_security_rejects_non_images_and_private_ips():
         validate_url("http://192.168.1.1/")
 
 
+def test_collection_detection_and_parsers():
+    from app.services import (
+        _parse_spotify_embed_collection,
+        _parse_yandex_collection_data,
+        is_collection_url,
+    )
+
+    assert is_collection_url("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy", "spotify") == "album"
+    assert is_collection_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "spotify") == "playlist"
+    assert is_collection_url("https://open.spotify.com/track/1k7KiEjaHaQxwUBO87k1FN", "spotify") is None
+
+    assert is_collection_url("https://music.yandex.ru/album/12345", "yandex") == "album"
+    assert is_collection_url("https://music.yandex.ru/album/12345/track/67890", "yandex") is None
+    assert is_collection_url("https://music.yandex.ru/users/goga/playlists/1000", "yandex") == "playlist"
+    assert is_collection_url("https://music.yandex.ru/playlists/lk.abc-123", "yandex") == "playlist"
+
+    assert is_collection_url("https://music.youtube.com/playlist?list=PL12345", "youtube_music") == "playlist"
+    assert is_collection_url("https://music.youtube.com/watch?v=abc&list=RDAMVM", "youtube_music") is None
+    assert is_collection_url("https://soundcloud.com/artist/sets/my-ep", "soundcloud") == "playlist"
+    assert is_collection_url("https://music.apple.com/us/album/foo/12345", "apple_music") == "album"
+    assert is_collection_url("https://music.apple.com/us/album/foo/12345?i=678", "apple_music") is None
+    assert is_collection_url("https://www.deezer.com/playlist/908622995", "deezer") == "playlist"
+
+    # Spotify embed collection parser
+    sp_payload = {
+        "props": {
+            "pageProps": {
+                "state": {
+                    "data": {
+                        "entity": {
+                            "name": "Test Album",
+                            "subtitle": "CODE80",
+                            "coverArt": {"sources": [{"url": "https://i.scdn.co/image/cover", "width": 640}]},
+                            "trackList": [
+                                {
+                                    "title": "ADRENACHROME",
+                                    "subtitle": "CODE80,\xa0ALLME",
+                                    "uri": "spotify:track:1k7KiEjaHaQxwUBO87k1FN",
+                                    "duration": 136000,
+                                }
+                            ],
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sp_col = _parse_spotify_embed_collection(sp_payload, "album", "https://open.spotify.com/album/abc")
+    assert sp_col is not None
+    assert sp_col.kind == "collection"
+    assert sp_col.title == "Test Album"
+    assert len(sp_col.tracks) == 1
+    assert sp_col.tracks[0].artist == "CODE80, ALLME"
+    assert sp_col.tracks[0].cover_url == "https://i.scdn.co/image/cover"
+
+    # Yandex album parser
+    ya_album = _parse_yandex_collection_data(
+        {
+            "title": "Звезда по имени Солнце",
+            "artists": [{"name": "Кино"}],
+            "coverUri": "avatars.yandex.net/get-music-content/1/2/%%",
+            "volumes": [
+                [
+                    {
+                        "id": 101,
+                        "title": "Пачка сигарет",
+                        "artists": [{"name": "Кино"}],
+                        "albums": [{"id": 55, "title": "Звезда по имени Солнце"}],
+                        "durationMs": 268000,
+                    }
+                ]
+            ],
+        },
+        "album",
+        "https://music.yandex.ru/album/55",
+    )
+    assert ya_album is not None
+    assert ya_album.collection_type == "album"
+    assert len(ya_album.tracks) == 1
+    assert ya_album.tracks[0].title == "Пачка сигарет"
+    assert ya_album.tracks[0].cover_url == "https://avatars.yandex.net/get-music-content/1/2/600x600"
+
+
+
 
 
 

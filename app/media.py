@@ -639,6 +639,17 @@ async def download_tagged_mp3(
                         raise
 
             cover_bytes = custom_cover_bytes
+            if not cover_bytes and not cover_url and resolved_service == "spotify" and track_id:
+                try:
+                    async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": BROWSER_UA}) as client:
+                        oe = await client.get(
+                            "https://open.spotify.com/oembed",
+                            params={"url": f"https://open.spotify.com/track/{track_id}"},
+                        )
+                        if oe.status_code == 200:
+                            cover_url = oe.json().get("thumbnail_url") or ""
+                except Exception:
+                    pass
             if not cover_bytes and cover_url:
                 cover_bytes = await _fetch_cover_bytes(cover_url)
 

@@ -5,6 +5,8 @@
     mode: "audio", // "audio" | "video"
     apiBase: resolveInitialApiBase(),
     audioData: null,
+    collectionData: null,
+    collectionAbort: null,
     customCoverFile: null,
     customCoverObjectUrl: null,
     videoData: null,
@@ -43,6 +45,24 @@
     audioFilenamePreview: document.getElementById("audioFilenamePreview"),
     downloadMp3Btn: document.getElementById("downloadMp3Btn"),
     audioStatus: document.getElementById("audioStatus"),
+
+    collectionResult: document.getElementById("collectionResult"),
+    colCoverImg: document.getElementById("colCoverImg"),
+    colCoverFallback: document.getElementById("colCoverFallback"),
+    colTypeBadge: document.getElementById("colTypeBadge"),
+    colCountLabel: document.getElementById("colCountLabel"),
+    colTitle: document.getElementById("colTitle"),
+    colSubtitle: document.getElementById("colSubtitle"),
+    colTruncatedNote: document.getElementById("colTruncatedNote"),
+    colSelectAll: document.getElementById("colSelectAll"),
+    colBitrateSelect: document.getElementById("colBitrateSelect"),
+    colCancelBtn: document.getElementById("colCancelBtn"),
+    colDownloadZipBtn: document.getElementById("colDownloadZipBtn"),
+    colProgressWrap: document.getElementById("colProgressWrap"),
+    colProgressFill: document.getElementById("colProgressFill"),
+    colProgressText: document.getElementById("colProgressText"),
+    colTrackList: document.getElementById("colTrackList"),
+    colStatus: document.getElementById("colStatus"),
 
     videoResult: document.getElementById("videoResult"),
     videoThumbImg: document.getElementById("videoThumbImg"),
@@ -178,7 +198,7 @@
     els.modeVideoBtn.setAttribute("aria-selected", String(!isAudio));
 
     els.urlInput.placeholder = isAudio
-      ? "Вставьте ссылку на трек (Spotify, Яндекс Музыка, YouTube Music, SoundCloud)..."
+      ? "Ссылка на трек, альбом или плейлист (Spotify, Яндекс Музыка, YouTube Music, SoundCloud)..."
       : "Вставьте ссылку на видео YouTube (youtube.com или youtu.be)...";
 
     els.supportedServices.innerHTML = isAudio
@@ -187,6 +207,7 @@
 
     showError("");
     els.audioResult.classList.toggle("hidden", !isAudio || !state.audioData);
+    els.collectionResult.classList.toggle("hidden", !isAudio || !state.collectionData);
     els.videoResult.classList.toggle("hidden", isAudio || !state.videoData);
   }
 
@@ -238,6 +259,7 @@
 
   function renderAudioResult(data) {
     state.audioData = data;
+    state.collectionData = null;
     clearCustomCover();
 
     els.audioServiceTag.textContent = data.service_label || "Audio";
@@ -253,8 +275,255 @@
 
     updateTelegramPreview();
     setStatus(els.audioStatus, "");
+    els.collectionResult.classList.add("hidden");
     els.videoResult.classList.add("hidden");
     els.audioResult.classList.remove("hidden");
+  }
+
+  // Zero-dependency PKZIP STORE archive builder (MP3s are already compressed; UTF-8 filenames supported).
+  const CRC32_TABLE = (() => {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      tbl[i] = c >>> 0;
+    }
+    return tbl;
+  })();
+
+  function crc32(bytes) {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function buildStoreZip(files) {
+    const encoder = new TextEncoder();
+    const usedNames = new Set();
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+
+    for (const file of files) {
+      let name = file.name || "track.mp3";
+      if (usedNames.has(name.toLowerCase())) {
+        const dot = name.lastIndexOf(".");
+        const base = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : "";
+        let n = 2;
+        while (usedNames.has(`${base} (${n})${ext}`.toLowerCase())) n++;
+        name = `${base} (${n})${ext}`;
+      }
+      usedNames.add(name.toLowerCase());
+
+      const nameBytes = encoder.encode(name);
+      const data = file.bytes;
+      const crc = crc32(data);
+      const size = data.length;
+
+      const localHeader = new Uint8Array(30 + nameBytes.length);
+      const lv = new DataView(localHeader.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true); // version needed
+      lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+      lv.setUint16(8, 0, true); // method: STORE
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, size, true);
+      lv.setUint32(22, size, true);
+      lv.setUint16(26, nameBytes.length, true);
+      localHeader.set(nameBytes, 30);
+
+      localParts.push(localHeader, data);
+
+      const centralHeader = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(centralHeader.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, size, true);
+      cv.setUint32(24, size, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint32(42, offset, true);
+      centralHeader.set(nameBytes, 46);
+      centralParts.push(centralHeader);
+
+      offset += localHeader.length + size;
+    }
+
+    const centralSize = centralParts.reduce((acc, part) => acc + part.length, 0);
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+
+    return new Blob([...localParts, ...centralParts, eocd], { type: "application/zip" });
+  }
+
+  function pluralTracks(n) {
+    const abs = Math.abs(n) % 100;
+    const last = abs % 10;
+    if (abs > 10 && abs < 20) return `${n} треков`;
+    if (last === 1) return `${n} трек`;
+    if (last >= 2 && last <= 4) return `${n} трека`;
+    return `${n} треков`;
+  }
+
+  function updateCollectionSelectedButton() {
+    const checks = Array.from(els.colTrackList.querySelectorAll(".col-track-check"));
+    const selected = checks.filter((c) => c.checked).length;
+    els.colSelectAll.checked = checks.length > 0 && selected === checks.length;
+    els.colSelectAll.indeterminate = selected > 0 && selected < checks.length;
+    const lbl = els.colDownloadZipBtn.querySelector(".btn-label");
+    if (!state.collectionAbort && lbl) {
+      lbl.textContent = selected > 0 ? `Скачать ZIP (${selected})` : "Выберите треки";
+      els.colDownloadZipBtn.disabled = selected === 0;
+    }
+  }
+
+  async function fetchSingleTrackMp3(track, bitrate, signal) {
+    const formData = new FormData();
+    formData.append("url", track.source_url || "");
+    formData.append("service", track.service || "");
+    formData.append("track_id", track.track_id || "");
+    formData.append("title", track.title || "Track");
+    formData.append("artist", track.artist || "");
+    formData.append("album", track.album || "");
+    formData.append("cover_url", track.cover_url || "");
+    formData.append("bitrate", String(bitrate || 320));
+    if (track.duration) formData.append("duration", String(track.duration));
+
+    const resp = await fetch(apiUrl("/api/download/mp3"), {
+      method: "POST",
+      body: formData,
+      signal,
+    });
+    if (!resp.ok) {
+      throw new Error(await parseErrorResponse(resp));
+    }
+    const blob = await resp.blob();
+    const fallback = `${sanitizeDisplayFilename(track.artist ? `${track.artist} – ${track.title}` : track.title)}.mp3`;
+    const filename = extractFilenameFromHeader(resp.headers.get("Content-Disposition"), fallback);
+    return { blob, filename };
+  }
+
+  function renderCollectionResult(data) {
+    if (state.collectionAbort) {
+      state.collectionAbort.abort();
+      state.collectionAbort = null;
+    }
+    state.collectionData = data;
+    state.audioData = null;
+
+    const kindLabel = data.collection_type === "album" ? "Альбом" : "Плейлист";
+    els.colTypeBadge.textContent = `${kindLabel} · ${data.service_label || "Audio"}`;
+    els.colTitle.textContent = data.title || kindLabel;
+    els.colSubtitle.textContent = data.subtitle || "";
+    const tracks = data.tracks || [];
+    els.colCountLabel.textContent = pluralTracks(tracks.length);
+
+    if (data.cover_url) {
+      els.colCoverImg.src = apiUrl(`/api/cover-proxy?url=${encodeURIComponent(data.cover_url)}`);
+      els.colCoverImg.classList.remove("hidden");
+      els.colCoverFallback.classList.add("hidden");
+    } else {
+      els.colCoverImg.removeAttribute("src");
+      els.colCoverImg.classList.add("hidden");
+      els.colCoverFallback.classList.remove("hidden");
+    }
+
+    if (data.truncated) {
+      els.colTruncatedNote.textContent = `Показаны первые ${tracks.length} из ${data.total_count} треков (лимит сервера на одну выгрузку).`;
+      els.colTruncatedNote.classList.remove("hidden");
+    } else {
+      els.colTruncatedNote.classList.add("hidden");
+    }
+
+    els.colProgressWrap.classList.add("hidden");
+    els.colProgressFill.style.width = "0%";
+    els.colCancelBtn.classList.add("hidden");
+    setStatus(els.colStatus, "");
+
+    els.colTrackList.innerHTML = "";
+    tracks.forEach((tr, idx) => {
+      const row = document.createElement("div");
+      row.className = "col-track-row";
+      row.dataset.index = String(idx);
+      row.setAttribute("role", "listitem");
+
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "col-track-check";
+      check.checked = true;
+      check.dataset.index = String(idx);
+      check.addEventListener("change", updateCollectionSelectedButton);
+
+      const num = document.createElement("span");
+      num.className = "col-track-num";
+      num.textContent = String(idx + 1).padStart(2, "0");
+
+      const main = document.createElement("div");
+      main.className = "col-track-main";
+      const tEl = document.createElement("div");
+      tEl.className = "col-track-title";
+      tEl.textContent = tr.title || "Без названия";
+      const aEl = document.createElement("div");
+      aEl.className = "col-track-artist";
+      aEl.textContent = tr.artist || "Неизвестный исполнитель";
+      main.append(tEl, aEl);
+
+      const dur = document.createElement("span");
+      dur.className = "col-track-dur";
+      dur.textContent = tr.duration ? formatDuration(tr.duration) : "";
+
+      const st = document.createElement("span");
+      st.className = "col-track-state";
+
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "col-track-dl";
+      dlBtn.textContent = "MP3";
+      dlBtn.title = "Скачать этот трек отдельно";
+      dlBtn.addEventListener("click", async () => {
+        dlBtn.disabled = true;
+        row.classList.remove("is-err", "is-done");
+        row.classList.add("is-active");
+        st.className = "col-track-state";
+        st.textContent = "…";
+        try {
+          const { blob, filename } = await fetchSingleTrackMp3(tr, els.colBitrateSelect.value);
+          triggerBrowserDownload(blob, filename);
+          row.classList.remove("is-active");
+          row.classList.add("is-done");
+          st.className = "col-track-state ok";
+          st.textContent = "✓";
+          st.title = filename;
+        } catch (err) {
+          row.classList.remove("is-active");
+          row.classList.add("is-err");
+          st.className = "col-track-state err";
+          st.textContent = "✕";
+          st.title = err.message || "Ошибка";
+        } finally {
+          dlBtn.disabled = false;
+        }
+      });
+
+      row.append(check, num, main, dur, st, dlBtn);
+      els.colTrackList.appendChild(row);
+    });
+
+    updateCollectionSelectedButton();
+    els.audioResult.classList.add("hidden");
+    els.videoResult.classList.add("hidden");
+    els.collectionResult.classList.remove("hidden");
   }
 
   function formatSizeMb(mb) {
@@ -338,6 +607,7 @@
     els.videoFormatSummary.textContent = `MP4 · ${activeQ ? activeQ.label : `${state.selectedQuality}p`}`;
     updateVideoLimitState();
     els.audioResult.classList.add("hidden");
+    els.collectionResult.classList.add("hidden");
     els.videoResult.classList.remove("hidden");
   }
 
@@ -455,6 +725,8 @@
       const data = await resp.json();
       if (state.mode === "video") {
         renderVideoResult(data);
+      } else if (data.kind === "collection") {
+        renderCollectionResult(data);
       } else {
         renderAudioResult(data);
       }
@@ -465,6 +737,128 @@
       showError(msg);
     } finally {
       setButtonLoading(els.inspectBtn, false);
+    }
+  });
+
+  // Playlist / Album batch download controls
+  els.colCoverImg.addEventListener("error", () => {
+    els.colCoverImg.classList.add("hidden");
+    els.colCoverFallback.classList.remove("hidden");
+  });
+
+  els.colSelectAll.addEventListener("change", () => {
+    const checked = els.colSelectAll.checked;
+    els.colTrackList.querySelectorAll(".col-track-check").forEach((c) => {
+      c.checked = checked;
+    });
+    updateCollectionSelectedButton();
+  });
+
+  els.colCancelBtn.addEventListener("click", () => {
+    if (state.collectionAbort) {
+      state.collectionAbort.abort();
+    }
+  });
+
+  els.colDownloadZipBtn.addEventListener("click", async () => {
+    const data = state.collectionData;
+    if (!data || state.collectionAbort) return;
+
+    const checks = Array.from(els.colTrackList.querySelectorAll(".col-track-check"));
+    const selectedIndices = checks
+      .filter((c) => c.checked)
+      .map((c) => Number(c.dataset.index));
+    if (selectedIndices.length === 0) return;
+
+    const controller = new AbortController();
+    state.collectionAbort = controller;
+    const bitrate = els.colBitrateSelect.value || "320";
+    const total = selectedIndices.length;
+
+    els.colDownloadZipBtn.disabled = true;
+    els.colDownloadZipBtn.querySelector(".spinner").classList.remove("hidden");
+    els.colDownloadZipBtn.querySelector(".btn-label").textContent = "Скачиваем...";
+    els.colCancelBtn.classList.remove("hidden");
+    els.colProgressWrap.classList.remove("hidden");
+    els.colProgressFill.style.width = "2%";
+    setStatus(els.colStatus, "");
+
+    const downloadedFiles = [];
+    let failedCount = 0;
+    let doneCount = 0;
+
+    for (const idx of selectedIndices) {
+      if (controller.signal.aborted) break;
+      const tr = data.tracks[idx];
+      const row = els.colTrackList.querySelector(`.col-track-row[data-index="${idx}"]`);
+      const st = row?.querySelector(".col-track-state");
+      const label = tr.artist ? `${tr.artist} – ${tr.title}` : tr.title;
+
+      els.colProgressText.textContent = `Скачиваем ${doneCount + 1} из ${total}: ${label}`;
+      if (row) {
+        row.classList.remove("is-done", "is-err");
+        row.classList.add("is-active");
+        row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      if (st) {
+        st.className = "col-track-state";
+        st.textContent = "…";
+      }
+
+      try {
+        const { blob, filename } = await fetchSingleTrackMp3(tr, bitrate, controller.signal);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        downloadedFiles.push({ name: filename, bytes });
+        if (row) {
+          row.classList.remove("is-active");
+          row.classList.add("is-done");
+        }
+        if (st) {
+          st.className = "col-track-state ok";
+          st.textContent = "✓";
+          st.title = filename;
+        }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          if (row) row.classList.remove("is-active");
+          if (st) st.textContent = "";
+          break;
+        }
+        failedCount += 1;
+        if (row) {
+          row.classList.remove("is-active");
+          row.classList.add("is-err");
+        }
+        if (st) {
+          st.className = "col-track-state err";
+          st.textContent = "✕";
+          st.title = err.message || "Не удалось скачать";
+        }
+      }
+
+      doneCount += 1;
+      els.colProgressFill.style.width = `${Math.round((doneCount / total) * 100)}%`;
+    }
+
+    const wasAborted = controller.signal.aborted;
+    state.collectionAbort = null;
+    els.colDownloadZipBtn.querySelector(".spinner").classList.add("hidden");
+    els.colCancelBtn.classList.add("hidden");
+    updateCollectionSelectedButton();
+
+    if (downloadedFiles.length > 0) {
+      els.colProgressText.textContent = `Собираем ZIP-архив (${downloadedFiles.length} MP3)...`;
+      const zipBlob = buildStoreZip(downloadedFiles);
+      const zipName = `${sanitizeDisplayFilename(data.title || "playlist")}.zip`;
+      triggerBrowserDownload(zipBlob, zipName);
+      const suffix = failedCount > 0 ? ` (не удалось скачать: ${failedCount})` : "";
+      const prefix = wasAborted ? "Остановлено — сохранено" : "Готово";
+      setStatus(els.colStatus, `${prefix}: ${zipName} — ${pluralTracks(downloadedFiles.length)}${suffix}`, "ok");
+      els.colProgressText.textContent = `Готово: ${downloadedFiles.length} из ${total}`;
+    } else if (wasAborted) {
+      setStatus(els.colStatus, "Выгрузка остановлена.", "");
+    } else {
+      setStatus(els.colStatus, "Не удалось скачать выбранные треки.", "err");
     }
   });
 
