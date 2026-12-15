@@ -204,3 +204,60 @@ def test_download_mp3_endpoint_tags_and_headers(monkeypatch: pytest.MonkeyPatch,
     assert str(tags["TIT2"]) == "From the Dirt"
     assert len(tags.getall("APIC")) == 1
 
+
+def test_resolve_yt_cookies_file_and_soundcloud_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import base64
+    from app.services import resolve_yt_cookies_file
+
+    # 1. File-based cookie is copied to a writable location
+    src_cookie = tmp_path / "ro_cookies.txt"
+    src_cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    monkeypatch.setenv("YT_COOKIES_FILE", str(src_cookie))
+    monkeypatch.delenv("YT_COOKIES_CONTENT", raising=False)
+    monkeypatch.delenv("YT_COOKIES_BASE64", raising=False)
+    resolved = resolve_yt_cookies_file()
+    assert resolved is not None and resolved != str(src_cookie)
+    assert Path(resolved).read_text(encoding="utf-8").startswith("# Netscape")
+
+    # 2. Base64 env var works without a file on disk
+    monkeypatch.delenv("YT_COOKIES_FILE", raising=False)
+    monkeypatch.setenv("YT_COOKIES_BASE64", base64.b64encode(b"# Netscape B64\n").decode())
+    resolved_b64 = resolve_yt_cookies_file()
+    assert resolved_b64 is not None
+    assert Path(resolved_b64).read_text(encoding="utf-8").startswith("# Netscape B64")
+
+    # 3. Spotify track falls back to SoundCloud when YouTube rejects cloud IP
+    def fail_yt(*args, **kwargs):
+        raise RuntimeError("ERROR: [youtube] Sign in to confirm you're not a bot")
+
+    def fake_sc_search(*args, **kwargs):
+        return "https://soundcloud.com/surrenderdorothy/whatcouldpossiblygowrong"
+
+    def fake_dl(source_url: str, out_dir: Path, bitrate: int) -> Path:
+        assert "soundcloud.com" in source_url
+        mp3_path = out_dir / "track.mp3"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1", "-q:a", "2", str(mp3_path)],
+            check=True,
+            capture_output=True,
+        )
+        return mp3_path
+
+    monkeypatch.setattr("app.media._find_best_youtube_audio_url_sync", fail_yt)
+    monkeypatch.setattr("app.media._find_best_soundcloud_audio_url_sync", fake_sc_search)
+    monkeypatch.setattr("app.media._download_mp3_via_ytdlp_sync", fake_dl)
+
+    resp = client.post(
+        "/api/download/mp3",
+        data={
+            "url": "https://open.spotify.com/track/3i4Lpiypfpay0UieoRixGl",
+            "service": "spotify",
+            "title": "WhatCouldPossiblyGoWrong",
+            "artist": "surrenderdorothy",
+            "bitrate": "320",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-audio-source"] == "soundcloud_match"
+
+

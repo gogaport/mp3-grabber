@@ -7,6 +7,7 @@ import json
 import os
 import re
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -151,6 +152,43 @@ def split_artist_title(raw_title: str, fallback_artist: str = "") -> tuple[str, 
     return clean_artist_name(fallback_artist), cleaned
 
 
+def resolve_yt_cookies_file() -> str | None:
+    """Resolve YouTube cookies from file, Render Secret File (/etc/secrets/cookies.txt), or env var."""
+    import shutil
+    import tempfile
+
+    writable_copy = Path(tempfile.gettempdir()) / "mp3grab_yt_cookies.txt"
+
+    file_candidates = [
+        os.getenv("YT_COOKIES_FILE", "").strip(),
+        "/etc/secrets/cookies.txt",
+    ]
+    for path in file_candidates:
+        if path and os.path.isfile(path):
+            # Copy to /tmp because Render mounts /etc/secrets as read-only and yt-dlp may update cookies.
+            shutil.copyfile(path, writable_copy)
+            os.chmod(writable_copy, 0o600)
+            return str(writable_copy)
+
+    raw_b64 = os.getenv("YT_COOKIES_BASE64", "").strip()
+    if raw_b64:
+        try:
+            decoded = base64.b64decode(raw_b64)
+            writable_copy.write_bytes(decoded)
+            os.chmod(writable_copy, 0o600)
+            return str(writable_copy)
+        except Exception:
+            return None
+
+    raw_text = os.getenv("YT_COOKIES_CONTENT", "").strip()
+    if raw_text:
+        writable_copy.write_text(raw_text + "\n", encoding="utf-8")
+        os.chmod(writable_copy, 0o600)
+        return str(writable_copy)
+
+    return None
+
+
 def _yt_dlp_base_opts() -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
@@ -159,8 +197,8 @@ def _yt_dlp_base_opts() -> dict[str, Any]:
         "skip_download": True,
         "socket_timeout": 20,
     }
-    cookies = os.getenv("YT_COOKIES_FILE", "").strip()
-    if cookies and os.path.isfile(cookies):
+    cookies = resolve_yt_cookies_file()
+    if cookies:
         opts["cookiefile"] = cookies
     return opts
 

@@ -14,7 +14,13 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from app.media import download_tagged_mp3, download_youtube_mp4
-from app.services import BROWSER_UA, inspect_audio_url, inspect_video_url, is_safe_cover_url
+from app.services import (
+    BROWSER_UA,
+    inspect_audio_url,
+    inspect_video_url,
+    is_safe_cover_url,
+    resolve_yt_cookies_file,
+)
 from app.tagger import content_disposition_header
 
 load_dotenv()
@@ -54,10 +60,7 @@ async def health() -> dict:
         "status": "ok",
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "yandex_direct": bool(os.getenv("YANDEX_MUSIC_TOKEN", "").strip()),
-        "yt_cookies": bool(
-            os.getenv("YT_COOKIES_FILE", "").strip()
-            and os.path.isfile(os.getenv("YT_COOKIES_FILE", "").strip())
-        ),
+        "yt_cookies": resolve_yt_cookies_file() is not None,
         "spotify_api": bool(
             os.getenv("SPOTIFY_CLIENT_ID", "").strip() and os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
         ),

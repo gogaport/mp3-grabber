@@ -17,6 +17,7 @@ from app.services import (
     BROWSER_UA,
     detect_service,
     is_safe_cover_url,
+    resolve_yt_cookies_file,
     validate_url,
 )
 from app.tagger import build_audio_filename, build_video_filename, tag_mp3
@@ -49,8 +50,8 @@ def _yt_dlp_common_opts() -> dict[str, Any]:
         "noplaylist": True,
         "socket_timeout": 25,
     }
-    cookies = os.getenv("YT_COOKIES_FILE", "").strip()
-    if cookies and os.path.isfile(cookies):
+    cookies = resolve_yt_cookies_file()
+    if cookies:
         opts["cookiefile"] = cookies
     return opts
 
@@ -152,24 +153,25 @@ def _score_candidate(entry: dict[str, Any], artist: str, title: str, target_dura
     return score
 
 
-def _find_best_youtube_audio_url_sync(artist: str, title: str, target_duration: int | None) -> str:
-    query = f"{artist} - {title}".strip(" -")
-    if not query:
-        raise ValueError("Не указаны исполнитель и название трека для поиска аудио.")
-
+def _find_best_audio_url_sync(
+    artist: str,
+    title: str,
+    target_duration: int | None,
+    queries: list[str],
+    default_url_prefix: str = "",
+) -> str:
     opts = {
         **_yt_dlp_common_opts(),
         "skip_download": True,
         "extract_flat": "in_playlist",
     }
-    search_queries = [f"ytsearch5:{query} audio", f"ytsearch5:{query}"]
     candidates: list[dict[str, Any]] = []
 
     with yt_dlp.YoutubeDL(opts) as ydl:
-        for sq in search_queries:
+        for sq in queries:
             try:
                 res = ydl.extract_info(sq, download=False)
-                entries = [e for e in (res or {}).get("entries") or [] if e and e.get("id")]
+                entries = [e for e in (res or {}).get("entries") or [] if e and (e.get("url") or e.get("id"))]
                 if entries:
                     candidates = entries
                     break
@@ -177,13 +179,45 @@ def _find_best_youtube_audio_url_sync(artist: str, title: str, target_duration: 
                 continue
 
     if not candidates:
-        raise ValueError(f"Не удалось найти аудио для «{query}» на YouTube.")
+        raise ValueError(f"Не удалось найти аудио для «{artist} - {title}».")
 
     best = max(candidates, key=lambda e: _score_candidate(e, artist, title, target_duration))
     url = best.get("url") or best.get("webpage_url") or ""
     if url.startswith("http"):
         return url
-    return f"https://www.youtube.com/watch?v={best['id']}"
+    if default_url_prefix and best.get("id"):
+        return f"{default_url_prefix}{best['id']}"
+    raise ValueError("Не удалось определить ссылку на аудио-источник.")
+
+
+def _find_best_youtube_audio_url_sync(artist: str, title: str, target_duration: int | None) -> str:
+    query = f"{artist} - {title}".strip(" -")
+    if not query:
+        raise ValueError("Не указаны исполнитель и название трека для поиска аудио.")
+    return _find_best_audio_url_sync(
+        artist,
+        title,
+        target_duration,
+        queries=[f"ytsearch5:{query} audio", f"ytsearch5:{query}"],
+        default_url_prefix="https://www.youtube.com/watch?v=",
+    )
+
+
+def _find_best_soundcloud_audio_url_sync(artist: str, title: str, target_duration: int | None) -> str:
+    query = f"{artist} {title}".strip()
+    if not query:
+        raise ValueError("Не указаны исполнитель и название трека для поиска аудио.")
+    return _find_best_audio_url_sync(
+        artist,
+        title,
+        target_duration,
+        queries=[f"scsearch5:{query}"],
+    )
+
+
+def _is_youtube_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "sign in to confirm" in msg or "not a bot" in msg or "use --cookies" in msg
 
 
 def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -> Path:
@@ -234,11 +268,33 @@ async def download_tagged_mp3(
         if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
             audio_origin = "yandex_direct"
         elif resolved_service in ("spotify", "yandex", "apple_music", "deezer"):
-            yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-            mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
-            audio_origin = "youtube_match"
+            try:
+                yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
+                mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+                audio_origin = "youtube_match"
+            except Exception as yt_err:
+                # Fallback to SoundCloud when YouTube requires cookies on cloud server IPs.
+                try:
+                    sc_url = await asyncio.to_thread(_find_best_soundcloud_audio_url_sync, artist, title, duration)
+                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
+                    audio_origin = "soundcloud_match"
+                except Exception:
+                    if _is_youtube_auth_error(yt_err):
+                        raise RuntimeError(
+                            "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
+                            "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                        ) from yt_err
+                    raise yt_err
         else:
-            mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
+            try:
+                mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
+            except Exception as exc:
+                if _is_youtube_auth_error(exc):
+                    raise RuntimeError(
+                        "YouTube запросил авторизацию с IP сервера. "
+                        "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                    ) from exc
+                raise
 
         cover_bytes = custom_cover_bytes
         if not cover_bytes and cover_url:
@@ -305,6 +361,11 @@ async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Pat
         mp4_path, title = await asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir)
         filename = build_video_filename(title, q, "mp4")
         return tmp_dir, mp4_path, filename
-    except Exception:
+    except Exception as exc:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        if _is_youtube_auth_error(exc):
+            raise RuntimeError(
+                "YouTube запросил авторизацию с IP сервера. "
+                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+            ) from exc
         raise
