@@ -200,6 +200,8 @@ def _yt_dlp_base_opts() -> dict[str, Any]:
     cookies = resolve_yt_cookies_file()
     if cookies:
         opts["cookiefile"] = cookies
+        # tv_samsung supports cookies without a PO token and unlocks 2K/4K streams that tv_downgraded/HLS cap at 1080p.
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv_samsung", "tv_downgraded", "web"]}}
     return opts
 
 
@@ -632,6 +634,40 @@ async def inspect_audio_url(raw_url: str) -> TrackMetadata:
     return await asyncio.to_thread(_extract_ytdlp_audio_sync, url, service)
 
 
+def _classify_video_tier(fmt: dict[str, Any]) -> int | None:
+    """Map a YouTube video format to its standard tier (360..2160) across 16:9, 21:9 ultrawide, and 9:16 Shorts."""
+    valid_tiers = [t for t, _ in VIDEO_QUALITY_TIERS]
+
+    # 1. Trust YouTube's own format_note when present (e.g. "2160p", "2160p60", "1440p HDR").
+    note = str(fmt.get("format_note") or "")
+    m = re.match(r"^(\d{3,4})p", note.strip(), re.IGNORECASE)
+    if m:
+        noted = int(m.group(1))
+        for tier in valid_tiers:
+            if abs(noted - tier) <= 20:
+                return tier
+
+    h = fmt.get("height") or 0
+    w = fmt.get("width") or 0
+    if not h and not w:
+        return None
+
+    # 2. Match by short side (16:9, 9:16, 4:3, 1:1) and long side (21:9 ultrawide); take the higher canonical tier.
+    short_side = min(w, h) if (w and h) else (h or w)
+    long_side = max(w, h)
+
+    matched: list[int] = []
+    for tier in valid_tiers:
+        if abs(short_side - tier) <= 25:
+            matched.append(tier)
+            break
+    for min_long, tier in ((3600, 2160), (2400, 1440), (1800, 1080), (1200, 720), (800, 480), (600, 360)):
+        if long_side >= min_long:
+            matched.append(tier)
+            break
+    return max(matched) if matched else None
+
+
 def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
     opts = _yt_dlp_base_opts()
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -649,25 +685,23 @@ def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
             if sz > best_audio_size:
                 best_audio_size = sz
 
-    height_sizes: dict[int, int] = {}
+    tier_sizes: dict[int, int] = {}
     for f in formats:
-        h = f.get("height")
-        w = f.get("width")
         vcodec = f.get("vcodec")
-        if not h or not vcodec or vcodec == "none":
+        if not vcodec or vcodec == "none":
             continue
-        tier_val = min(w, h) if w else h
+        tier = _classify_video_tier(f)
+        if not tier:
+            continue
         sz = f.get("filesize") or f.get("filesize_approx") or 0
-        # Prefer larger/better stream estimate for a given resolution tier
-        if tier_val not in height_sizes or (sz and sz > height_sizes[tier_val]):
-            height_sizes[tier_val] = sz
+        if tier not in tier_sizes or (sz and sz > tier_sizes[tier]):
+            tier_sizes[tier] = sz
 
     available_qualities: list[dict[str, Any]] = []
     for tier_height, label in VIDEO_QUALITY_TIERS:
-        matching_heights = [h for h in height_sizes if abs(h - tier_height) <= 20]
-        if matching_heights:
-            exact_h = max(matching_heights)
-            est_bytes = height_sizes[exact_h] + best_audio_size if height_sizes[exact_h] else None
+        if tier_height in tier_sizes:
+            v_sz = tier_sizes[tier_height]
+            est_bytes = v_sz + best_audio_size if v_sz else None
             available_qualities.append(
                 {
                     "height": tier_height,

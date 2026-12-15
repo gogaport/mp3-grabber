@@ -53,6 +53,7 @@ def _yt_dlp_common_opts() -> dict[str, Any]:
     cookies = resolve_yt_cookies_file()
     if cookies:
         opts["cookiefile"] = cookies
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv_samsung", "tv_downgraded", "web"]}}
     return opts
 
 
@@ -308,21 +309,40 @@ async def download_tagged_mp3(
         raise
 
 
+TIER_MAX_LONG = {
+    2160: 3840,
+    1440: 2560,
+    1080: 1920,
+    720: 1280,
+    480: 854,
+    360: 640,
+}
+
+
 def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[Path, str]:
     out_tmpl = str(tmp_dir / "video.%(ext)s")
+    max_long = TIER_MAX_LONG.get(quality, 1920)
+    # Landscape/ultrawide: width<=max_long & height<=quality; portrait Shorts: width<=quality & height<=max_long.
+    land = f"[width<={max_long}][height<={quality}]"
+    port = f"[width<={quality}][height<={max_long}]"
+
     if quality <= 1080:
-        # Prefer H.264 + AAC for universal playback on Telegram, iOS, macOS, Windows, and browsers.
+        # Prefer H.264 + AAC for universal playback on iOS, macOS, Windows, and browsers.
         fmt = (
-            f"bestvideo[height<={quality}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best"
+            f"bestvideo{land}[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+            f"bestvideo{port}[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+            f"bestvideo{land}[ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo{port}[ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo{land}+bestaudio/bestvideo{port}+bestaudio/best[height<={quality}]/best"
         )
     else:
         # 2K / 4K streams on YouTube are VP9/AV1; prefer MP4/M4A mux without slow video re-encoding.
         fmt = (
-            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={quality}]+bestaudio[acodec^=mp4a]/"
-            f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best"
+            f"bestvideo{land}[ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo{port}[ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo{land}+bestaudio[acodec^=mp4a]/"
+            f"bestvideo{port}+bestaudio[acodec^=mp4a]/"
+            f"bestvideo{land}+bestaudio/bestvideo{port}+bestaudio/best[height<={quality}]/best"
         )
 
     opts = {

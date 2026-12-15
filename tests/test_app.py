@@ -261,3 +261,18 @@ def test_resolve_yt_cookies_file_and_soundcloud_fallback(monkeypatch: pytest.Mon
     assert resp.headers["x-audio-source"] == "soundcloud_match"
 
 
+def test_video_tier_classification_2k_4k_ultrawide_and_shorts():
+    from app.services import _classify_video_tier
+
+    # Standard 16:9
+    assert _classify_video_tier({"width": 3840, "height": 2160, "format_note": "2160p60"}) == 2160
+    assert _classify_video_tier({"width": 2560, "height": 1440, "format_note": "1440p"}) == 1440
+    # Ultrawide 21:9 without format_note
+    assert _classify_video_tier({"width": 3840, "height": 1608, "format_note": ""}) == 2160
+    assert _classify_video_tier({"width": 2560, "height": 1072, "format_note": ""}) == 1440
+    assert _classify_video_tier({"width": 1920, "height": 804, "format_note": ""}) == 1080
+    # Vertical 9:16 Shorts
+    assert _classify_video_tier({"width": 1080, "height": 1920, "format_note": ""}) == 1080
+
+
+
