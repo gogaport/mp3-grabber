@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+cookies.txt
+*.mp3
+*.mp4
+.pytest_cache/
+.DS_Store

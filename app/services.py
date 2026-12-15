@@ -1,0 +1,666 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import html
+import json
+import os
+import re
+from dataclasses import asdict, dataclass
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import yt_dlp
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+ALLOWED_COVER_HOST_SUFFIXES = (
+    "scdn.co",
+    "spotifycdn.com",
+    "yandex.net",
+    "yandex.ru",
+    "ytimg.com",
+    "ggpht.com",
+    "googleusercontent.com",
+    "sndcdn.com",
+    "mzstatic.com",
+    "dzcdn.net",
+    "deezer.com",
+    "bcbits.com",
+)
+
+SERVICE_LABELS = {
+    "spotify": "Spotify",
+    "yandex": "Яндекс Музыка",
+    "youtube_music": "YouTube Music",
+    "youtube": "YouTube",
+    "soundcloud": "SoundCloud",
+    "apple_music": "Apple Music",
+    "deezer": "Deezer",
+    "other": "Audio",
+}
+
+NOISE_SUFFIX_RE = re.compile(
+    r"\s*[\(\[]"
+    r"(?:official\s+(?:music\s+)?(?:video|audio|visualizer|lyric\s+video|hd|4k)|"
+    r"lyrics?|audio|lyric\s+video|visualizer|music\s+video|hd|hq|4k|"
+    r"explicit|clean|prod\.?[^)\]]*)"
+    r"[\)\]]\s*$",
+    re.IGNORECASE,
+)
+
+TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*Topic$", re.IGNORECASE)
+DASH_SPLIT_RE = re.compile(r"\s+[–—-]\s+")
+
+VIDEO_QUALITY_TIERS = [
+    (2160, "4K · 2160p"),
+    (1440, "2K · 1440p"),
+    (1080, "Full HD · 1080p"),
+    (720, "HD · 720p"),
+    (480, "SD · 480p"),
+    (360, "360p"),
+]
+
+
+@dataclass
+class TrackMetadata:
+    service: str
+    service_label: str
+    title: str
+    artist: str
+    album: str = ""
+    duration: int | None = None
+    cover_url: str = ""
+    source_url: str = ""
+    track_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def validate_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if not url or url.startswith("-"):
+        raise ValueError("Введите корректную ссылку (http:// или https://).")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Ссылка должна начинаться с http:// или https://.")
+    host = (parsed.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith("169.254."):
+        raise ValueError("Локальные адреса не поддерживаются.")
+    return url
+
+
+def detect_service(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+
+    if host in ("open.spotify.com", "spotify.com", "play.spotify.com", "spotify.link", "spoti.fi"):
+        return "spotify"
+    if host.startswith("music.yandex."):
+        return "yandex"
+    if host == "music.youtube.com":
+        return "youtube_music"
+    if host in ("youtube.com", "m.youtube.com", "youtu.be"):
+        return "youtube"
+    if host in ("soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"):
+        return "soundcloud"
+    if host == "music.apple.com":
+        return "apple_music"
+    if host in ("deezer.com", "deezer.page.link", "link.deezer.com"):
+        return "deezer"
+    return "other"
+
+
+def is_safe_cover_url(url: str) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_COVER_HOST_SUFFIXES)
+
+
+def clean_track_title(title: str) -> str:
+    cleaned = title.strip()
+    # Strip up to two trailing YouTube noise annotations like "(Official Video) [HD]"
+    for _ in range(2):
+        updated = NOISE_SUFFIX_RE.sub("", cleaned).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def clean_artist_name(artist: str) -> str:
+    return TOPIC_SUFFIX_RE.sub("", artist.strip()).strip()
+
+
+def split_artist_title(raw_title: str, fallback_artist: str = "") -> tuple[str, str]:
+    cleaned = clean_track_title(raw_title)
+    parts = DASH_SPLIT_RE.split(cleaned, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        return parts[0].strip(), parts[1].strip()
+    return clean_artist_name(fallback_artist), cleaned
+
+
+def _yt_dlp_base_opts() -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "socket_timeout": 20,
+    }
+    cookies = os.getenv("YT_COOKIES_FILE", "").strip()
+    if cookies and os.path.isfile(cookies):
+        opts["cookiefile"] = cookies
+    return opts
+
+
+def _extract_meta_tag(page_html: str, prop: str) -> str:
+    patterns = [
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, page_html, re.IGNORECASE)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return ""
+
+
+async def _resolve_redirects(client: httpx.AsyncClient, url: str) -> str:
+    try:
+        resp = await client.get(url, follow_redirects=True)
+        return str(resp.url)
+    except Exception:
+        return url
+
+
+async def _fetch_spotify_api_metadata(client: httpx.AsyncClient, track_id: str) -> TrackMetadata | None:
+    client_id = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+    if not client_id or not client_secret:
+        return None
+    auth = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+    tok = await client.post(
+        "https://accounts.spotify.com/api/token",
+        headers={"Authorization": f"Basic {auth}"},
+        data={"grant_type": "client_credentials"},
+    )
+    if tok.status_code != 200:
+        return None
+    access_token = tok.json().get("access_token")
+    if not access_token:
+        return None
+    res = await client.get(
+        f"https://api.spotify.com/v1/tracks/{track_id}",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    if res.status_code != 200:
+        return None
+    data = res.json()
+    artists = ", ".join(a["name"] for a in data.get("artists", []) if a.get("name"))
+    images = data.get("album", {}).get("images", [])
+    cover_url = images[0]["url"] if images else ""
+    duration_ms = data.get("duration_ms")
+    return TrackMetadata(
+        service="spotify",
+        service_label=SERVICE_LABELS["spotify"],
+        title=data.get("name", ""),
+        artist=artists,
+        album=data.get("album", {}).get("name", ""),
+        duration=round(duration_ms / 1000) if duration_ms else None,
+        cover_url=cover_url,
+        source_url=f"https://open.spotify.com/track/{track_id}",
+        track_id=track_id,
+    )
+
+
+async def fetch_spotify_metadata(url: str) -> TrackMetadata:
+    async with httpx.AsyncClient(
+        timeout=15.0,
+        headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
+        follow_redirects=True,
+    ) as client:
+        resolved = url
+        if urlparse(url).hostname in ("spotify.link", "spoti.fi"):
+            resolved = await _resolve_redirects(client, url)
+
+        m = re.search(r"/track/([A-Za-z0-9]+)", resolved)
+        if not m:
+            raise ValueError("Нужна ссылка именно на трек Spotify (например, open.spotify.com/track/...).")
+        track_id = m.group(1)
+        canonical_url = f"https://open.spotify.com/track/{track_id}"
+
+        api_meta = await _fetch_spotify_api_metadata(client, track_id)
+        if api_meta and api_meta.title:
+            return api_meta
+
+        # Primary zero-config source: Spotify's public embed page includes full JSON metadata.
+        embed_resp = await client.get(f"https://open.spotify.com/embed/track/{track_id}")
+        if embed_resp.status_code == 200:
+            next_data_match = re.search(
+                r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+                embed_resp.text,
+                re.DOTALL,
+            )
+            if next_data_match:
+                try:
+                    payload = json.loads(next_data_match.group(1))
+                    entity = (
+                        payload.get("props", {})
+                        .get("pageProps", {})
+                        .get("state", {})
+                        .get("data", {})
+                        .get("entity", {})
+                    )
+                    title = entity.get("name") or entity.get("title") or ""
+                    artists = ", ".join(
+                        a.get("name", "") for a in entity.get("artists", []) if a.get("name")
+                    )
+                    cover_url = ""
+                    images = (
+                        entity.get("visualIdentity", {}).get("image")
+                        or entity.get("coverArt", {}).get("sources")
+                        or []
+                    )
+                    if images:
+                        best = max(images, key=lambda item: item.get("maxWidth") or item.get("width") or 0)
+                        cover_url = best.get("url", "")
+                    duration_ms = entity.get("duration")
+                    if title:
+                        return TrackMetadata(
+                            service="spotify",
+                            service_label=SERVICE_LABELS["spotify"],
+                            title=title,
+                            artist=artists,
+                            album="",
+                            duration=round(duration_ms / 1000) if duration_ms else None,
+                            cover_url=cover_url,
+                            source_url=canonical_url,
+                            track_id=track_id,
+                        )
+                except Exception:
+                    pass
+
+        # Fallback: Spotify page OG tags + oEmbed.
+        title, artist, cover_url = "", "", ""
+        oembed = await client.get("https://open.spotify.com/oembed", params={"url": canonical_url})
+        if oembed.status_code == 200:
+            odata = oembed.json()
+            title = odata.get("title", "")
+            cover_url = odata.get("thumbnail_url", "")
+
+        page_resp = await client.get(canonical_url)
+        if page_resp.status_code == 200:
+            og_title = _extract_meta_tag(page_resp.text, "og:title")
+            og_desc = _extract_meta_tag(page_resp.text, "og:description")
+            og_image = _extract_meta_tag(page_resp.text, "og:image")
+            if og_title and not title:
+                title = og_title
+            if og_image and not cover_url:
+                cover_url = og_image
+            if og_desc:
+                # Typical Spotify og:description: "Artist1, Artist2 · Album · Song · 2023"
+                artist = og_desc.split("·")[0].strip()
+
+        if not title:
+            raise ValueError("Не удалось получить данные трека из Spotify. Проверьте ссылку.")
+
+        return TrackMetadata(
+            service="spotify",
+            service_label=SERVICE_LABELS["spotify"],
+            title=title,
+            artist=artist,
+            album="",
+            duration=None,
+            cover_url=cover_url,
+            source_url=canonical_url,
+            track_id=track_id,
+        )
+
+
+def _format_yandex_cover(cover_uri: str) -> str:
+    if not cover_uri:
+        return ""
+    uri = cover_uri.replace("%%", "600x600")
+    if uri.startswith("http"):
+        return uri
+    return f"https://{uri.lstrip('/')}"
+
+
+async def fetch_yandex_metadata(url: str) -> TrackMetadata:
+    m = re.search(r"/track/(\d+)", url)
+    if not m:
+        raise ValueError(
+            "Нужна ссылка на конкретный трек Яндекс Музыки (например, music.yandex.ru/album/.../track/...)."
+        )
+    track_id = m.group(1)
+
+    headers = {"User-Agent": BROWSER_UA, "Accept-Language": "ru-RU,ru;q=0.9"}
+    token = os.getenv("YANDEX_MUSIC_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"OAuth {token}"
+
+    async with httpx.AsyncClient(timeout=15.0, headers=headers, follow_redirects=True) as client:
+        # Primary: Yandex Music REST API works for track metadata without auth on public tracks.
+        api_resp = await client.get(f"https://api.music.yandex.net/tracks/{track_id}")
+        if api_resp.status_code == 200:
+            try:
+                result = api_resp.json().get("result") or []
+                if result:
+                    track = result[0]
+                    title = track.get("title", "")
+                    version = track.get("version", "")
+                    if version and version.lower() not in title.lower():
+                        title = f"{title} ({version})"
+                    artists = ", ".join(
+                        a.get("name", "") for a in track.get("artists", []) if a.get("name")
+                    )
+                    albums = track.get("albums") or []
+                    album_title = albums[0].get("title", "") if albums else ""
+                    cover_uri = track.get("coverUri") or (albums[0].get("coverUri", "") if albums else "")
+                    duration_ms = track.get("durationMs")
+                    if title:
+                        return TrackMetadata(
+                            service="yandex",
+                            service_label=SERVICE_LABELS["yandex"],
+                            title=title,
+                            artist=artists,
+                            album=album_title,
+                            duration=round(duration_ms / 1000) if duration_ms else None,
+                            cover_url=_format_yandex_cover(cover_uri),
+                            source_url=url,
+                            track_id=track_id,
+                        )
+            except Exception:
+                pass
+
+        # Fallback 1: Yandex Music public web handler.
+        handler_resp = await client.get(
+            "https://music.yandex.ru/handlers/track.jsx",
+            params={"track": track_id},
+            headers={"Referer": "https://music.yandex.ru/"},
+        )
+        if handler_resp.status_code == 200:
+            try:
+                track = handler_resp.json().get("track") or {}
+                title = track.get("title", "")
+                artists = ", ".join(
+                    a.get("name", "") for a in track.get("artists", []) if a.get("name")
+                )
+                albums = track.get("albums") or []
+                album_title = albums[0].get("title", "") if albums else ""
+                cover_uri = track.get("coverUri") or (albums[0].get("coverUri", "") if albums else "")
+                duration_ms = track.get("durationMs")
+                if title:
+                    return TrackMetadata(
+                        service="yandex",
+                        service_label=SERVICE_LABELS["yandex"],
+                        title=title,
+                        artist=artists,
+                        album=album_title,
+                        duration=round(duration_ms / 1000) if duration_ms else None,
+                        cover_url=_format_yandex_cover(cover_uri),
+                        source_url=url,
+                        track_id=track_id,
+                    )
+            except Exception:
+                pass
+
+        # Fallback 2: OpenGraph tags on the track page.
+        page_resp = await client.get(url)
+        if page_resp.status_code == 200:
+            og_title = _extract_meta_tag(page_resp.text, "og:title")
+            og_image = _extract_meta_tag(page_resp.text, "og:image")
+            if og_title and "Яндекс" not in og_title:
+                # Often formatted as "Track — Artist. Слушать онлайн..."
+                base = og_title.split(".")[0].strip()
+                parts = DASH_SPLIT_RE.split(base, maxsplit=1)
+                if len(parts) == 2:
+                    title, artist = parts[0].strip(), parts[1].strip()
+                else:
+                    title, artist = base, ""
+                return TrackMetadata(
+                    service="yandex",
+                    service_label=SERVICE_LABELS["yandex"],
+                    title=title,
+                    artist=artist,
+                    album="",
+                    duration=None,
+                    cover_url=og_image,
+                    source_url=url,
+                    track_id=track_id,
+                )
+
+    raise ValueError(
+        "Не удалось получить данные трека с Яндекс Музыки (возможно, сработала капча или региональное ограничение). "
+        "Добавьте YANDEX_MUSIC_TOKEN в .env или используйте ссылку Spotify / YouTube Music."
+    )
+
+
+async def fetch_apple_music_metadata(url: str) -> TrackMetadata:
+    parsed = urlparse(url)
+    track_id = (parse_qs(parsed.query).get("i") or [""])[0]
+    if not track_id:
+        m = re.search(r"/song/[^/]+/(\d+)", parsed.path)
+        track_id = m.group(1) if m else ""
+    if not track_id:
+        raise ValueError("Нужна ссылка на конкретный трек Apple Music (с параметром ?i=... или /song/...).")
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://itunes.apple.com/lookup", params={"id": track_id})
+        if resp.status_code == 200:
+            results = resp.json().get("results") or []
+            if results:
+                item = results[0]
+                artwork = item.get("artworkUrl100", "").replace("100x100bb", "600x600bb")
+                duration_ms = item.get("trackTimeMillis")
+                return TrackMetadata(
+                    service="apple_music",
+                    service_label=SERVICE_LABELS["apple_music"],
+                    title=item.get("trackName", ""),
+                    artist=item.get("artistName", ""),
+                    album=item.get("collectionName", ""),
+                    duration=round(duration_ms / 1000) if duration_ms else None,
+                    cover_url=artwork,
+                    source_url=url,
+                    track_id=track_id,
+                )
+    raise ValueError("Не удалось получить данные трека из Apple Music.")
+
+
+async def fetch_deezer_metadata(url: str) -> TrackMetadata:
+    async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": BROWSER_UA}, follow_redirects=True) as client:
+        resolved = await _resolve_redirects(client, url)
+        m = re.search(r"/track/(\d+)", resolved)
+        if not m:
+            raise ValueError("Нужна ссылка на конкретный трек Deezer (deezer.com/track/...).")
+        track_id = m.group(1)
+        resp = await client.get(f"https://api.deezer.com/track/{track_id}")
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("title"):
+                contributors = data.get("contributors") or []
+                artists = ", ".join(c["name"] for c in contributors if c.get("name"))
+                if not artists:
+                    artists = (data.get("artist") or {}).get("name", "")
+                album = data.get("album") or {}
+                cover_url = album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or ""
+                return TrackMetadata(
+                    service="deezer",
+                    service_label=SERVICE_LABELS["deezer"],
+                    title=data["title"],
+                    artist=artists,
+                    album=album.get("title", ""),
+                    duration=data.get("duration"),
+                    cover_url=cover_url,
+                    source_url=f"https://www.deezer.com/track/{track_id}",
+                    track_id=track_id,
+                )
+    raise ValueError("Не удалось получить данные трека из Deezer.")
+
+
+def _pick_best_thumbnail(info: dict[str, Any], service: str) -> str:
+    thumb = info.get("thumbnail") or ""
+    thumbnails = info.get("thumbnails") or []
+
+    if service == "soundcloud":
+        for t in reversed(thumbnails):
+            u = t.get("url", "")
+            if "t500x500" in u or "original" in u:
+                return u
+        if thumb:
+            return re.sub(r"-(large|t300x300)\.", "-t500x500.", thumb)
+        return thumb
+
+    # For YouTube Music, prefer square thumbnails (lh3.googleusercontent.com or equal width/height).
+    square_candidates = [
+        t
+        for t in thumbnails
+        if t.get("url") and t.get("width") and t.get("height") and t["width"] == t["height"]
+    ]
+    if square_candidates:
+        return max(square_candidates, key=lambda t: t["width"])["url"]
+
+    for t in reversed(thumbnails):
+        u = t.get("url", "")
+        if "lh3.googleusercontent.com" in u or "maxresdefault" in u or "sddefault" in u:
+            return u
+    return thumb
+
+
+def _extract_ytdlp_audio_sync(url: str, service: str) -> TrackMetadata:
+    opts = _yt_dlp_base_opts()
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            raise ValueError("Не удалось получить информацию о треке.")
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
+
+    raw_title = info.get("track") or info.get("title") or ""
+    artists_list = info.get("artists")
+    if isinstance(artists_list, list) and artists_list:
+        explicit_artist = ", ".join(clean_artist_name(str(a)) for a in artists_list if a)
+    else:
+        explicit_artist = clean_artist_name(str(info.get("artist") or info.get("creator") or ""))
+
+    uploader = clean_artist_name(str(info.get("uploader") or info.get("channel") or ""))
+
+    if info.get("track") and explicit_artist:
+        artist, title = explicit_artist, str(info["track"]).strip()
+    elif service in ("soundcloud", "youtube", "other"):
+        artist, title = split_artist_title(raw_title, fallback_artist=explicit_artist or uploader)
+    else:
+        artist = explicit_artist or uploader
+        title = clean_track_title(raw_title)
+
+    return TrackMetadata(
+        service=service,
+        service_label=SERVICE_LABELS.get(service, "Audio"),
+        title=title,
+        artist=artist,
+        album=str(info.get("album") or "").strip(),
+        duration=int(info["duration"]) if info.get("duration") else None,
+        cover_url=_pick_best_thumbnail(info, service),
+        source_url=info.get("webpage_url") or url,
+        track_id=str(info.get("id") or ""),
+    )
+
+
+async def inspect_audio_url(raw_url: str) -> TrackMetadata:
+    url = validate_url(raw_url)
+    service = detect_service(url)
+
+    if service == "spotify":
+        return await fetch_spotify_metadata(url)
+    if service == "yandex":
+        return await fetch_yandex_metadata(url)
+    if service == "apple_music":
+        return await fetch_apple_music_metadata(url)
+    if service == "deezer":
+        return await fetch_deezer_metadata(url)
+
+    return await asyncio.to_thread(_extract_ytdlp_audio_sync, url, service)
+
+
+def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
+    opts = _yt_dlp_base_opts()
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            raise ValueError("Не удалось получить информацию о видео.")
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
+
+    formats = info.get("formats") or []
+    best_audio_size = 0
+    for f in formats:
+        if f.get("vcodec") == "none" and f.get("acodec") != "none":
+            sz = f.get("filesize") or f.get("filesize_approx") or 0
+            if sz > best_audio_size:
+                best_audio_size = sz
+
+    height_sizes: dict[int, int] = {}
+    for f in formats:
+        h = f.get("height")
+        vcodec = f.get("vcodec")
+        if not h or not vcodec or vcodec == "none":
+            continue
+        sz = f.get("filesize") or f.get("filesize_approx") or 0
+        # Prefer larger/better stream estimate for a given height
+        if h not in height_sizes or (sz and sz > height_sizes[h]):
+            height_sizes[h] = sz
+
+    available_qualities: list[dict[str, Any]] = []
+    for tier_height, label in VIDEO_QUALITY_TIERS:
+        matching_heights = [h for h in height_sizes if abs(h - tier_height) <= 20]
+        if matching_heights:
+            exact_h = max(matching_heights)
+            est_bytes = height_sizes[exact_h] + best_audio_size if height_sizes[exact_h] else None
+            available_qualities.append(
+                {
+                    "height": tier_height,
+                    "label": label,
+                    "est_size_mb": round(est_bytes / (1024 * 1024), 1) if est_bytes else None,
+                }
+            )
+
+    if not available_qualities:
+        available_qualities = [
+            {"height": 1080, "label": "Full HD · 1080p", "est_size_mb": None},
+            {"height": 720, "label": "HD · 720p", "est_size_mb": None},
+        ]
+
+    heights = [q["height"] for q in available_qualities]
+    default_quality = 1080 if 1080 in heights else min(heights, key=lambda h: abs(h - 1080))
+
+    return {
+        "service": "youtube",
+        "service_label": "YouTube",
+        "title": info.get("title") or "YouTube Video",
+        "channel": info.get("channel") or info.get("uploader") or "",
+        "duration": int(info["duration"]) if info.get("duration") else None,
+        "thumbnail": info.get("thumbnail") or "",
+        "source_url": info.get("webpage_url") or url,
+        "qualities": available_qualities,
+        "default_quality": default_quality,
+    }
+
+
+async def inspect_video_url(raw_url: str) -> dict[str, Any]:
+    url = validate_url(raw_url)
+    service = detect_service(url)
+    if service not in ("youtube", "youtube_music"):
+        raise ValueError("Для скачивания MP4 вставьте ссылку на видео с YouTube (youtube.com или youtu.be).")
+    return await asyncio.to_thread(_extract_youtube_video_sync, url)

@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yt_dlp
+
+from app.services import (
+    BROWSER_UA,
+    detect_service,
+    is_safe_cover_url,
+    validate_url,
+)
+from app.tagger import build_audio_filename, build_video_filename, tag_mp3
+
+YANDEX_SIGN_SALT = "XGRlBW9FXlekgbPrRHuSiA"
+PENALTY_KEYWORDS = (
+    "live",
+    "concert",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "slowed",
+    "sped up",
+    "speed up",
+    "nightcore",
+    "8d audio",
+    "reverb",
+    "remix",
+    "reaction",
+    "tutorial",
+)
+VALID_BITRATES = {128, 192, 256, 320}
+VALID_VIDEO_QUALITIES = {360, 480, 720, 1080, 1440, 2160}
+
+
+def _yt_dlp_common_opts() -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+    }
+    cookies = os.getenv("YT_COOKIES_FILE", "").strip()
+    if cookies and os.path.isfile(cookies):
+        opts["cookiefile"] = cookies
+    return opts
+
+
+async def _fetch_cover_bytes(cover_url: str) -> bytes | None:
+    if not cover_url or not is_safe_cover_url(cover_url):
+        return None
+    try:
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            headers={"User-Agent": BROWSER_UA},
+            follow_redirects=True,
+        ) as client:
+            resp = await client.get(cover_url)
+            if resp.status_code == 200 and len(resp.content) <= 15 * 1024 * 1024:
+                return resp.content
+    except Exception:
+        return None
+    return None
+
+
+async def _try_yandex_direct_mp3(track_id: str, out_path: Path) -> bool:
+    """Download original MP3 directly from Yandex Music if YANDEX_MUSIC_TOKEN is configured."""
+    token = os.getenv("YANDEX_MUSIC_TOKEN", "").strip()
+    if not token or not track_id:
+        return False
+
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Authorization": f"OAuth {token}",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0, headers=headers, follow_redirects=True) as client:
+            info_resp = await client.get(f"https://api.music.yandex.net/tracks/{track_id}/download-info")
+            if info_resp.status_code != 200:
+                return False
+            entries = info_resp.json().get("result") or []
+            mp3_entries = [e for e in entries if e.get("codec") == "mp3" and e.get("downloadInfoUrl")]
+            if not mp3_entries:
+                return False
+            best = max(mp3_entries, key=lambda e: e.get("bitrateInKbps", 0))
+            xml_resp = await client.get(best["downloadInfoUrl"])
+            if xml_resp.status_code != 200:
+                return False
+
+            root = ET.fromstring(xml_resp.text)
+            host = root.findtext("host") or ""
+            path = root.findtext("path") or ""
+            ts = root.findtext("ts") or ""
+            s = root.findtext("s") or ""
+            if not (host and path and ts and s):
+                return False
+
+            sign = hashlib.md5(f"{YANDEX_SIGN_SALT}{path[1:]}{s}".encode()).hexdigest()
+            direct_url = f"https://{host}/get-mp3/{sign}/{ts}{path}"
+            audio_resp = await client.get(direct_url, timeout=60.0)
+            if audio_resp.status_code != 200 or len(audio_resp.content) < 10_000:
+                return False
+            out_path.write_bytes(audio_resp.content)
+            return True
+    except Exception:
+        return False
+
+
+def _score_candidate(entry: dict[str, Any], artist: str, title: str, target_duration: int | None) -> float:
+    score = 0.0
+    cand_title = (entry.get("title") or "").lower()
+    cand_channel = (entry.get("channel") or entry.get("uploader") or "").lower()
+    wanted_text = f"{artist} {title}".lower()
+
+    # Official auto-generated YouTube Music art tracks are almost always the cleanest studio audio.
+    if cand_channel.endswith(" - topic"):
+        score += 35.0
+
+    # Token overlap with requested title & artist.
+    tokens = [t for t in re.findall(r"[\wа-яё]+", wanted_text) if len(t) >= 2]
+    if tokens:
+        matched = sum(1 for tok in tokens if tok in cand_title or tok in cand_channel)
+        score += 30.0 * (matched / len(tokens))
+
+    # Penalize unwanted variants (live, slowed, remix, etc.) unless the user's track title asks for them.
+    for kw in PENALTY_KEYWORDS:
+        if kw in cand_title and kw not in wanted_text:
+            score -= 25.0
+
+    # Duration match is a strong signal for picking the exact studio version.
+    cand_duration = entry.get("duration")
+    if target_duration and cand_duration:
+        diff = abs(float(cand_duration) - float(target_duration))
+        if diff <= 5:
+            score += 40.0
+        elif diff <= 12:
+            score += 25.0
+        elif diff <= 25:
+            score += 8.0
+        else:
+            score -= min(60.0, diff * 0.5)
+
+    return score
+
+
+def _find_best_youtube_audio_url_sync(artist: str, title: str, target_duration: int | None) -> str:
+    query = f"{artist} - {title}".strip(" -")
+    if not query:
+        raise ValueError("Не указаны исполнитель и название трека для поиска аудио.")
+
+    opts = {
+        **_yt_dlp_common_opts(),
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+    }
+    search_queries = [f"ytsearch5:{query} audio", f"ytsearch5:{query}"]
+    candidates: list[dict[str, Any]] = []
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        for sq in search_queries:
+            try:
+                res = ydl.extract_info(sq, download=False)
+                entries = [e for e in (res or {}).get("entries") or [] if e and e.get("id")]
+                if entries:
+                    candidates = entries
+                    break
+            except Exception:
+                continue
+
+    if not candidates:
+        raise ValueError(f"Не удалось найти аудио для «{query}» на YouTube.")
+
+    best = max(candidates, key=lambda e: _score_candidate(e, artist, title, target_duration))
+    url = best.get("url") or best.get("webpage_url") or ""
+    if url.startswith("http"):
+        return url
+    return f"https://www.youtube.com/watch?v={best['id']}"
+
+
+def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -> Path:
+    out_tmpl = str(tmp_dir / "track.%(ext)s")
+    opts = {
+        **_yt_dlp_common_opts(),
+        "format": "bestaudio/best",
+        "outtmpl": out_tmpl,
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": str(bitrate),
+            }
+        ],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([source_url])
+
+    mp3_files = list(tmp_dir.glob("*.mp3"))
+    if not mp3_files:
+        raise RuntimeError("Не удалось сконвертировать аудио в MP3.")
+    return mp3_files[0]
+
+
+async def download_tagged_mp3(
+    url: str,
+    title: str,
+    artist: str,
+    album: str = "",
+    cover_url: str = "",
+    service: str = "",
+    track_id: str = "",
+    duration: int | None = None,
+    bitrate: int = 320,
+    custom_cover_bytes: bytes | None = None,
+) -> tuple[Path, Path, str, str]:
+    """Download MP3, write clean ID3v2.3 tags + square cover, return (tmp_dir, mp3_path, filename, audio_origin)."""
+    clean_url = validate_url(url)
+    resolved_service = service or detect_service(clean_url)
+    bitrate = bitrate if bitrate in VALID_BITRATES else 320
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_audio_"))
+    try:
+        mp3_path = tmp_dir / "track.mp3"
+        audio_origin = resolved_service
+
+        if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
+            audio_origin = "yandex_direct"
+        elif resolved_service in ("spotify", "yandex", "apple_music", "deezer"):
+            yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
+            mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+            audio_origin = "youtube_match"
+        else:
+            mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
+
+        cover_bytes = custom_cover_bytes
+        if not cover_bytes and cover_url:
+            cover_bytes = await _fetch_cover_bytes(cover_url)
+
+        await asyncio.to_thread(tag_mp3, mp3_path, title, artist, album, cover_bytes)
+        filename = build_audio_filename(artist, title, "mp3")
+        return tmp_dir, mp3_path, filename, audio_origin
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[Path, str]:
+    out_tmpl = str(tmp_dir / "video.%(ext)s")
+    if quality <= 1080:
+        # Prefer H.264 + AAC for universal playback on Telegram, iOS, macOS, Windows, and browsers.
+        fmt = (
+            f"bestvideo[height<={quality}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best"
+        )
+    else:
+        # 2K / 4K streams on YouTube are VP9/AV1; prefer MP4/M4A mux without slow video re-encoding.
+        fmt = (
+            f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={quality}]+bestaudio[acodec^=mp4a]/"
+            f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best"
+        )
+
+    opts = {
+        **_yt_dlp_common_opts(),
+        "format": fmt,
+        "outtmpl": out_tmpl,
+        "merge_output_format": "mp4",
+        "postprocessor_args": {
+            "merger": ["-movflags", "+faststart"],
+        },
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        title = (info or {}).get("title") or "YouTube Video"
+
+    mp4_files = list(tmp_dir.glob("*.mp4"))
+    if not mp4_files:
+        candidates = [p for p in tmp_dir.iterdir() if p.is_file()]
+        if not candidates:
+            raise RuntimeError("Не удалось скачать видео в MP4.")
+        mp4_files = candidates
+
+    return mp4_files[0], title
+
+
+async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Path, str]:
+    """Download YouTube video in MP4 up to requested quality (360..2160p), return (tmp_dir, mp4_path, filename)."""
+    clean_url = validate_url(url)
+    service = detect_service(clean_url)
+    if service not in ("youtube", "youtube_music"):
+        raise ValueError("Для скачивания MP4 нужна ссылка на YouTube.")
+
+    q = quality if quality in VALID_VIDEO_QUALITIES else 1080
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_video_"))
+    try:
+        mp4_path, title = await asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir)
+        filename = build_video_filename(title, q, "mp4")
+        return tmp_dir, mp4_path, filename
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise

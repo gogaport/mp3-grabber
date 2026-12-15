@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MP3 Grabber — Скачать музыку в MP3 и видео с YouTube в MP4</title>
+  <meta name="description" content="Скачивайте треки в MP3 из Spotify, Яндекс Музыки, YouTube Music и SoundCloud с обложкой и правильными тегами, а также видео с YouTube в MP4 до 4K." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1015'/%3E%3Cpath d='M13 22V10l10-2v12' stroke='%232ea6ff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10.5' cy='22.5' r='2.5' stroke='%232ea6ff' stroke-width='2.2' fill='none'/%3E%3Ccircle cx='20.5' cy='20.5' r='2.5' stroke='%232ea6ff' stroke-width='2.2' fill='none'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <path d="M9 18V6l11-2v12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="6.5" cy="18.5" r="2.5" stroke="currentColor" stroke-width="2"/>
+            <circle cx="17.5" cy="16.5" r="2.5" stroke="currentColor" stroke-width="2"/>
+          </svg>
+        </span>
+        <span class="brand-name">MP3 Grabber</span>
+      </div>
+
+      <button type="button" id="serverBtn" class="server-pill" title="Настройка адреса сервера (для GitHub Pages)">
+        <span id="serverDot" class="status-dot" aria-hidden="true"></span>
+        <span id="serverLabel">Сервер</span>
+      </button>
+    </header>
+
+    <main class="workspace">
+      <section class="hero">
+        <h1>Скачать музыку в MP3 по ссылке</h1>
+        <p class="subtitle">Вставьте ссылку — сервис подтянет обложку, исполнителей и название в формате <code>Исполнитель – Название</code></p>
+      </section>
+
+      <div id="serverBanner" class="notice-banner hidden" role="status">
+        <div>
+          <strong>Нужен адрес бэкенд-сервера.</strong>
+          <span>GitHub Pages раздаёт только интерфейс — укажите URL вашего развёрнутого сервера (Render / Railway / VPS).</span>
+        </div>
+        <button type="button" id="openServerModalFromBanner" class="btn-ghost btn-sm">Указать URL</button>
+      </div>
+
+      <section class="panel" aria-label="Загрузка по ссылке">
+        <div class="mode-switch" role="tablist" aria-label="Режим работы">
+          <button type="button" id="modeAudioBtn" class="mode-tab active" role="tab" aria-selected="true" data-mode="audio">
+            Музыка · MP3
+          </button>
+          <button type="button" id="modeVideoBtn" class="mode-tab" role="tab" aria-selected="false" data-mode="video">
+            YouTube · MP4
+          </button>
+        </div>
+
+        <form id="inspectForm" class="url-form" novalidate>
+          <div class="url-input-wrap">
+            <input
+              type="url"
+              id="urlInput"
+              name="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Вставьте ссылку на трек (Spotify, Яндекс Музыка, YouTube Music, SoundCloud)..."
+              aria-label="Ссылка на трек или видео"
+              required
+            />
+            <span id="detectedBadge" class="detected-badge hidden"></span>
+            <button type="button" id="pasteBtn" class="icon-btn" title="Вставить из буфера обмена" aria-label="Вставить из буфера">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" stroke="currentColor" stroke-width="1.8"/>
+              </svg>
+            </button>
+          </div>
+          <button type="submit" id="inspectBtn" class="btn-primary">
+            <span class="btn-label">Найти</span>
+            <span class="spinner hidden" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <div id="supportedServices" class="service-list" aria-label="Поддерживаемые сервисы">
+          <span>Spotify</span>
+          <span>Яндекс Музыка</span>
+          <span>YouTube Music</span>
+          <span>SoundCloud</span>
+          <span>Apple Music</span>
+          <span>Deezer</span>
+        </div>
+
+        <div id="errorBox" class="error-box hidden" role="alert"></div>
+      </section>
+
+      <!-- AUDIO PREVIEW + TAG EDITOR -->
+      <section id="audioResult" class="panel result-panel hidden" aria-label="Настройка тегов и скачивание MP3">
+        <div class="section-head">
+          <span class="section-label">Предпросмотр трека</span>
+          <span id="audioServiceTag" class="meta-pill"></span>
+        </div>
+
+        <div class="tg-stage">
+          <div class="tg-bubble">
+            <button type="button" id="coverPickBtn" class="tg-cover-btn" title="Нажмите, чтобы загрузить свою обложку">
+              <img id="tgCoverImg" class="tg-cover-img hidden" alt="Обложка трека" />
+              <div id="tgCoverFallback" class="tg-cover-fallback" aria-hidden="true">♪</div>
+              <span class="tg-play-overlay" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M8 5.14v14l11-7-11-7z"/>
+                </svg>
+              </span>
+              <span class="tg-dl-badge" aria-hidden="true">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none">
+                  <path d="M12 4v12m0 0l-5-5m5 5l5-5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+            </button>
+
+            <div class="tg-meta">
+              <div id="tgTitleLine" class="tg-title-line">Исполнитель – Название</div>
+              <div class="tg-sub-row">
+                <span id="tgStats" class="tg-stats">03:00, ~7.2 MB</span>
+                <span class="tg-time">
+                  <span id="tgClock">19:40</span>
+                  <svg width="15" height="11" viewBox="0 0 18 12" fill="none" aria-hidden="true">
+                    <path d="M1 6.5l3.2 3.2L11 2.5" stroke="#64b5f6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M6.5 6.5l3.2 3.2L16.5 2.5" stroke="#64b5f6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+              </div>
+            </div>
+          </div>
+          <p class="tg-hint">Нажмите на круглую обложку, чтобы при желании заменить её своей картинкой.</p>
+          <input type="file" id="coverFileInput" accept="image/*" class="hidden" />
+        </div>
+
+        <form id="audioDownloadForm" class="tag-form" novalidate>
+          <div class="field-grid">
+            <label class="field">
+              <span>Исполнитель (через запятую)</span>
+              <input type="text" id="artistInput" placeholder="NEET, h4rtbrkr, DethTech" />
+            </label>
+            <label class="field">
+              <span>Название трека</span>
+              <input type="text" id="titleInput" placeholder="From the Dirt" required />
+            </label>
+          </div>
+
+          <div class="field-grid field-grid-secondary">
+            <label class="field">
+              <span>Альбом <em class="optional">(необязательно)</em></span>
+              <input type="text" id="albumInput" placeholder="Название альбома или сингла" />
+            </label>
+            <label class="field">
+              <span>Битрейт MP3</span>
+              <select id="bitrateSelect">
+                <option value="320" selected>320 kbps · Максимальный</option>
+                <option value="256">256 kbps · Высокий</option>
+                <option value="192">192 kbps · Компактный</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="cover-actions">
+            <button type="button" id="changeCoverBtn" class="btn-ghost btn-sm">Загрузить свою обложку</button>
+            <button type="button" id="resetCoverBtn" class="btn-ghost btn-sm hidden">Вернуть оригинал</button>
+            <span id="customCoverName" class="muted-note"></span>
+          </div>
+
+          <div class="download-bar">
+            <div class="filename-preview">
+              <span class="filename-label">Файл:</span>
+              <code id="audioFilenamePreview">track.mp3</code>
+            </div>
+            <button type="submit" id="downloadMp3Btn" class="btn-primary btn-lg">
+              <span class="btn-label">Скачать MP3</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div id="audioStatus" class="status-line hidden" role="status"></div>
+        </form>
+      </section>
+
+      <!-- VIDEO PREVIEW + QUALITY PICKER -->
+      <section id="videoResult" class="panel result-panel hidden" aria-label="Выбор качества и скачивание YouTube MP4">
+        <div class="video-card">
+          <div class="video-thumb-wrap">
+            <img id="videoThumbImg" class="video-thumb" alt="Превью видео" />
+            <span id="videoDurationBadge" class="video-duration hidden"></span>
+          </div>
+          <div class="video-info">
+            <h2 id="videoTitle">Название видео</h2>
+            <p id="videoChannel" class="video-channel"></p>
+          </div>
+        </div>
+
+        <div class="quality-section">
+          <span class="section-label">Качество MP4</span>
+          <div id="qualityGrid" class="quality-grid" role="radiogroup" aria-label="Качество видео"></div>
+        </div>
+
+        <div class="download-bar">
+          <div class="filename-preview">
+            <span class="filename-label">Формат:</span>
+            <code id="videoFormatSummary">MP4 · Full HD (1080p)</code>
+          </div>
+          <button type="button" id="downloadMp4Btn" class="btn-primary btn-lg">
+            <span class="btn-label">Скачать MP4</span>
+            <span class="spinner hidden" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div id="videoStatus" class="status-line hidden" role="status"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- BACKEND URL SETTINGS MODAL (FOR GITHUB PAGES) -->
+  <div id="serverModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="serverModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="serverModalTitle">Адрес сервера API</h3>
+        <button type="button" id="closeServerModal" class="icon-btn" aria-label="Закрыть">✕</button>
+      </div>
+      <p class="modal-desc">
+        Если сайт открыт на GitHub Pages, укажите URL вашего бэкенда (например, <code>https://mp3-grabber.onrender.com</code>).
+        Если открыт напрямую с сервера — оставьте поле пустым.
+      </p>
+      <label class="field">
+        <span>URL бэкенда</span>
+        <input type="url" id="apiBaseInput" placeholder="https://your-backend.onrender.com" />
+      </label>
+      <div id="serverHealthMsg" class="status-line hidden"></div>
+      <div class="modal-actions">
+        <button type="button" id="clearApiBaseBtn" class="btn-ghost">Сбросить</button>
+        <button type="button" id="saveApiBaseBtn" class="btn-primary">Сохранить и проверить</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

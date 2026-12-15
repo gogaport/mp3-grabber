@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import io
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from mutagen.id3 import ID3
+from PIL import Image
+
+from app.main import app
+from app.media import _score_candidate
+from app.services import (
+    clean_artist_name,
+    clean_track_title,
+    detect_service,
+    is_safe_cover_url,
+    split_artist_title,
+    validate_url,
+)
+from app.tagger import (
+    build_audio_filename,
+    build_video_filename,
+    content_disposition_header,
+    prepare_square_cover,
+    tag_mp3,
+)
+
+client = TestClient(app)
+
+
+def test_url_validation_and_service_detection():
+    assert detect_service("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT") == "spotify"
+    assert detect_service("https://music.yandex.ru/album/1234/track/5678") == "yandex"
+    assert detect_service("https://music.youtube.com/watch?v=dQw4w9WgXcQ") == "youtube_music"
+    assert detect_service("https://youtu.be/dQw4w9WgXcQ") == "youtube"
+    assert detect_service("https://soundcloud.com/artist/track-name") == "soundcloud"
+    assert detect_service("https://music.apple.com/us/album/foo/123?i=456") == "apple_music"
+    assert detect_service("https://www.deezer.com/track/3135556") == "deezer"
+
+    with pytest.raises(ValueError):
+        validate_url("file:///etc/passwd")
+    with pytest.raises(ValueError):
+        validate_url("http://127.0.0.1:8000/secret")
+    with pytest.raises(ValueError):
+        validate_url("--exec=evil")
+
+
+def test_artist_title_cleaning_and_splitting():
+    assert clean_artist_name("Daft Punk - Topic") == "Daft Punk"
+    assert clean_track_title("From the Dirt (Official Audio) [HQ]") == "From the Dirt"
+    assert split_artist_title("NEET, h4rtbrkr, DethTech - From the Dirt (Official Video)") == (
+        "NEET, h4rtbrkr, DethTech",
+        "From the Dirt",
+    )
+    assert split_artist_title("Solo Track", fallback_artist="Artist - Topic") == (
+        "Artist",
+        "Solo Track",
+    )
+
+
+def test_cover_square_crop_and_id3v23_tagging(tmp_path: Path):
+    # Create a tiny valid MP3 using ffmpeg
+    mp3_path = tmp_path / "sample.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            "1",
+            "-q:a",
+            "2",
+            str(mp3_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    # Create a rectangular 1200x675 RGBA PNG cover (like a YouTube 16:9 thumbnail)
+    buf = io.BytesIO()
+    Image.new("RGBA", (1200, 675), (46, 166, 255, 255)).save(buf, format="PNG")
+    raw_png = buf.getvalue()
+
+    cropped = prepare_square_cover(raw_png, max_size=600)
+    with Image.open(io.BytesIO(cropped)) as square_img:
+        assert square_img.size == (600, 600)
+        assert square_img.format == "JPEG"
+
+    tag_mp3(
+        mp3_path,
+        title="From the Dirt",
+        artist="NEET, h4rtbrkr, DethTech",
+        album="Dirt EP",
+        cover_bytes=raw_png,
+    )
+
+    tags = ID3(str(mp3_path))
+    assert tags.version == (2, 3, 0)
+    assert str(tags["TIT2"]) == "From the Dirt"
+    assert str(tags["TPE1"]) == "NEET, h4rtbrkr, DethTech"
+    assert str(tags["TALB"]) == "Dirt EP"
+    apics = tags.getall("APIC")
+    assert len(apics) == 1
+    assert apics[0].type == 3
+    assert apics[0].mime == "image/jpeg"
+    with Image.open(io.BytesIO(apics[0].data)) as embedded:
+        assert embedded.size == (600, 600)
+
+
+def test_filenames_and_content_disposition():
+    fname = build_audio_filename("NEET, h4rtbrkr, DethTech", "From the Dirt")
+    assert fname == "NEET, h4rtbrkr, DethTech – From the Dirt.mp3"
+    ru_fname = build_audio_filename("Кино", "Группа крови")
+    assert ru_fname == "Кино – Группа крови.mp3"
+    cd = content_disposition_header(ru_fname)
+    assert "filename*=UTF-8''" in cd
+    assert build_video_filename("My / Video: Test?", 1080) == "My Video Test (1080p).mp4"
+
+
+def test_youtube_candidate_scoring():
+    studio = {"title": "From the Dirt", "channel": "NEET - Topic", "duration": 170}
+    slowed = {"title": "NEET - From the Dirt (slowed + reverb)", "channel": "Random", "duration": 220}
+    assert _score_candidate(studio, "NEET", "From the Dirt", 170) > _score_candidate(
+        slowed, "NEET", "From the Dirt", 170
+    )
+
+
+def test_cover_proxy_allowlist_and_api_routes():
+    assert is_safe_cover_url("https://i.scdn.co/image/abc")
+    assert is_safe_cover_url("https://avatars.yandex.net/get-music-content/1/2/600x600")
+    assert not is_safe_cover_url("https://evil.example.com/cover.jpg")
+    assert not is_safe_cover_url("http://127.0.0.1/internal")
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+    assert health.json()["ffmpeg"] is True
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "MP3 Grabber" in root.text
+
+    bad_proxy = client.get("/api/cover-proxy", params={"url": "https://evil.example.com/a.jpg"})
+    assert bad_proxy.status_code == 400
+
+    bad_video = client.post("/api/inspect", json={"url": "https://open.spotify.com/track/123", "mode": "video"})
+    assert bad_video.status_code == 400
+
+
+def test_download_mp3_endpoint_tags_and_headers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    def fake_download_mp3(source_url: str, out_dir: Path, bitrate: int) -> Path:
+        mp3_path = out_dir / "track.mp3"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo",
+                "-t",
+                "1",
+                "-q:a",
+                "2",
+                str(mp3_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return mp3_path
+
+    monkeypatch.setattr("app.media._download_mp3_via_ytdlp_sync", fake_download_mp3)
+
+    cover_buf = io.BytesIO()
+    Image.new("RGB", (800, 400), (20, 120, 210)).save(cover_buf, format="PNG")
+    cover_buf.seek(0)
+
+    resp = client.post(
+        "/api/download/mp3",
+        data={
+            "url": "https://soundcloud.com/neet/from-the-dirt",
+            "service": "soundcloud",
+            "title": "From the Dirt",
+            "artist": "NEET, h4rtbrkr, DethTech",
+            "album": "Single",
+            "bitrate": "320",
+        },
+        files={"cover_file": ("cover.png", cover_buf.getvalue(), "image/png")},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "audio/mpeg"
+    assert "From%20the%20Dirt.mp3" in resp.headers["content-disposition"]
+
+    saved = tmp_path / "downloaded.mp3"
+    saved.write_bytes(resp.content)
+    tags = ID3(str(saved))
+    assert tags.version == (2, 3, 0)
+    assert str(tags["TPE1"]) == "NEET, h4rtbrkr, DethTech"
+    assert str(tags["TIT2"]) == "From the Dirt"
+    assert len(tags.getall("APIC")) == 1
+
