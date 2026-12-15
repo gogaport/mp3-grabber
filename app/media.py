@@ -5,7 +5,9 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -42,18 +44,27 @@ PENALTY_KEYWORDS = (
 VALID_BITRATES = {128, 192, 256, 320}
 VALID_VIDEO_QUALITIES = {360, 480, 720, 1080, 1440, 2160}
 
+# Small in-memory cache of resolved direct audio stream URLs (15 min TTL) so download skips a second yt-dlp/Deno run.
+_STREAM_CACHE_TTL_SEC = 900.0
+_STREAM_CACHE_MAX = 32
+_AUDIO_STREAM_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
+_ACTIVE_PREFETCH: tuple[str, asyncio.Task[None]] | None = None
 
-def _yt_dlp_common_opts() -> dict[str, Any]:
+
+def _yt_dlp_common_opts(yt_clients: list[str] | None = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 25,
+        "concurrent_fragment_downloads": 4,
+        "http_chunk_size": 10 * 1024 * 1024,
     }
     cookies = resolve_yt_cookies_file()
     if cookies:
         opts["cookiefile"] = cookies
-        opts["extractor_args"] = {"youtube": {"player_client": ["tv_samsung", "tv_downgraded", "web"]}}
+        clients = yt_clients or ["tv_samsung"]
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
     return opts
 
 
@@ -221,27 +232,164 @@ def _is_youtube_auth_error(exc: Exception) -> bool:
     return "sign in to confirm" in msg or "not a bot" in msg or "use --cookies" in msg
 
 
-def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -> Path:
-    out_tmpl = str(tmp_dir / "track.%(ext)s")
+def _resolve_direct_audio_stream_sync(source_url: str) -> tuple[str, dict[str, str]] | None:
+    """Resolve a direct HTTPS bestaudio stream URL once using a single fast client."""
     opts = {
-        **_yt_dlp_common_opts(),
-        "format": "bestaudio/best",
-        "outtmpl": out_tmpl,
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": str(bitrate),
-            }
-        ],
+        **_yt_dlp_common_opts(["tv_samsung"]),
+        "format": "bestaudio[protocol^=http]/bestaudio/best",
+        "skip_download": True,
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([source_url])
+        info = ydl.extract_info(source_url, download=False)
+    if not info:
+        return None
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
 
-    mp3_files = list(tmp_dir.glob("*.mp3"))
-    if not mp3_files:
-        raise RuntimeError("Не удалось сконвертировать аудио в MP3.")
-    return mp3_files[0]
+    stream_url = info.get("url") or ""
+    protocol = str(info.get("protocol") or "")
+    if stream_url.startswith("http") and protocol in ("https", "http"):
+        headers = dict(info.get("http_headers") or {})
+        return stream_url, headers
+    return None
+
+
+def _get_cached_stream(source_url: str) -> tuple[str, dict[str, str]] | None:
+    entry = _AUDIO_STREAM_CACHE.get(source_url)
+    if not entry:
+        return None
+    expires_at, stream_url, headers = entry
+    if time.monotonic() >= expires_at:
+        _AUDIO_STREAM_CACHE.pop(source_url, None)
+        return None
+    return stream_url, headers
+
+
+def _store_cached_stream(source_url: str, stream_url: str, headers: dict[str, str]) -> None:
+    if len(_AUDIO_STREAM_CACHE) >= _STREAM_CACHE_MAX:
+        oldest_key = min(_AUDIO_STREAM_CACHE, key=lambda k: _AUDIO_STREAM_CACHE[k][0])
+        _AUDIO_STREAM_CACHE.pop(oldest_key, None)
+    _AUDIO_STREAM_CACHE[source_url] = (time.monotonic() + _STREAM_CACHE_TTL_SEC, stream_url, headers)
+
+
+def schedule_audio_prefetch(source_url: str) -> None:
+    """Kick off a single background prefetch while the user reviews track tags."""
+    global _ACTIVE_PREFETCH
+    if not source_url or _get_cached_stream(source_url):
+        return
+    if _ACTIVE_PREFETCH is not None:
+        prev_url, prev_task = _ACTIVE_PREFETCH
+        if prev_url == source_url and not prev_task.done():
+            return
+        if not prev_task.done():
+            prev_task.cancel()
+
+    async def _run() -> None:
+        try:
+            res = await asyncio.to_thread(_resolve_direct_audio_stream_sync, source_url)
+            if res:
+                _store_cached_stream(source_url, res[0], res[1])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    _ACTIVE_PREFETCH = (source_url, asyncio.create_task(_run()))
+
+
+async def _await_or_get_cached_stream(source_url: str) -> tuple[str, dict[str, str]] | None:
+    cached = _get_cached_stream(source_url)
+    if cached:
+        return cached
+    if _ACTIVE_PREFETCH is not None and _ACTIVE_PREFETCH[0] == source_url and not _ACTIVE_PREFETCH[1].done():
+        try:
+            await asyncio.wait_for(asyncio.shield(_ACTIVE_PREFETCH[1]), timeout=45.0)
+        except Exception:
+            pass
+        return _get_cached_stream(source_url)
+    return None
+
+
+def _encode_to_mp3_sync(raw_path: Path, mp3_path: Path, bitrate: int) -> None:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(raw_path),
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            f"{bitrate}k",
+            "-compression_level",
+            "7",
+            str(mp3_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitrate: int) -> Path | None:
+    cached = await _await_or_get_cached_stream(source_url)
+    if not cached:
+        return None
+    stream_url, headers = cached
+    raw_path = tmp_dir / "raw_audio"
+    mp3_path = tmp_dir / "track.mp3"
+    try:
+        async with httpx.AsyncClient(timeout=90.0, headers=headers, follow_redirects=True) as client:
+            async with client.stream("GET", stream_url) as resp:
+                if resp.status_code != 200:
+                    _AUDIO_STREAM_CACHE.pop(source_url, None)
+                    return None
+                with raw_path.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
+                        fh.write(chunk)
+        if raw_path.stat().st_size < 10_000:
+            return None
+        await asyncio.to_thread(_encode_to_mp3_sync, raw_path, mp3_path, bitrate)
+        return mp3_path
+    except Exception:
+        _AUDIO_STREAM_CACHE.pop(source_url, None)
+        return None
+
+
+def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -> Path:
+    out_tmpl = str(tmp_dir / "track.%(ext)s")
+
+    def _run(clients: list[str] | None) -> Path:
+        opts = {
+            **_yt_dlp_common_opts(clients),
+            "format": "bestaudio/best",
+            "outtmpl": out_tmpl,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": str(bitrate),
+                }
+            ],
+            "postprocessor_args": {
+                "extractaudio": ["-compression_level", "7"],
+            },
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([source_url])
+        mp3_files = list(tmp_dir.glob("*.mp3"))
+        if not mp3_files:
+            raise RuntimeError("Не удалось сконвертировать аудио в MP3.")
+        return mp3_files[0]
+
+    try:
+        return _run(["tv_samsung"])
+    except Exception:
+        if not resolve_yt_cookies_file():
+            raise
+        return _run(["tv_downgraded", "web"])
 
 
 async def download_tagged_mp3(
@@ -287,15 +435,20 @@ async def download_tagged_mp3(
                         ) from yt_err
                     raise yt_err
         else:
-            try:
-                mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
-            except Exception as exc:
-                if _is_youtube_auth_error(exc):
-                    raise RuntimeError(
-                        "YouTube запросил авторизацию с IP сервера. "
-                        "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-                    ) from exc
-                raise
+            cached_mp3 = await _try_download_from_cached_stream(clean_url, tmp_dir, bitrate)
+            if cached_mp3 is not None:
+                mp3_path = cached_mp3
+                audio_origin = f"{resolved_service}_cached"
+            else:
+                try:
+                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
+                except Exception as exc:
+                    if _is_youtube_auth_error(exc):
+                        raise RuntimeError(
+                            "YouTube запросил авторизацию с IP сервера. "
+                            "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                        ) from exc
+                    raise
 
         cover_bytes = custom_cover_bytes
         if not cover_bytes and cover_url:
@@ -345,27 +498,34 @@ def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[P
             f"bestvideo{land}+bestaudio/bestvideo{port}+bestaudio/best[height<={quality}]/best"
         )
 
-    opts = {
-        **_yt_dlp_common_opts(),
-        "format": fmt,
-        "outtmpl": out_tmpl,
-        "merge_output_format": "mp4",
-        "postprocessor_args": {
-            "merger": ["-movflags", "+faststart"],
-        },
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        title = (info or {}).get("title") or "YouTube Video"
+    def _run(clients: list[str] | None) -> tuple[Path, str]:
+        opts = {
+            **_yt_dlp_common_opts(clients),
+            "format": fmt,
+            "outtmpl": out_tmpl,
+            "merge_output_format": "mp4",
+            "postprocessor_args": {
+                "merger": ["-movflags", "+faststart"],
+            },
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            title = (info or {}).get("title") or "YouTube Video"
 
-    mp4_files = list(tmp_dir.glob("*.mp4"))
-    if not mp4_files:
-        candidates = [p for p in tmp_dir.iterdir() if p.is_file()]
-        if not candidates:
-            raise RuntimeError("Не удалось скачать видео в MP4.")
-        mp4_files = candidates
+        mp4_files = list(tmp_dir.glob("*.mp4"))
+        if not mp4_files:
+            candidates = [p for p in tmp_dir.iterdir() if p.is_file()]
+            if not candidates:
+                raise RuntimeError("Не удалось скачать видео в MP4.")
+            mp4_files = candidates
+        return mp4_files[0], title
 
-    return mp4_files[0], title
+    try:
+        return _run(["tv_samsung"])
+    except Exception:
+        if not resolve_yt_cookies_file():
+            raise
+        return _run(["tv_downgraded", "web"])
 
 
 async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Path, str]:

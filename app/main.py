@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from app.media import download_tagged_mp3, download_youtube_mp4
+from app.media import download_tagged_mp3, download_youtube_mp4, schedule_audio_prefetch
 from app.services import (
     BROWSER_UA,
     inspect_audio_url,
@@ -74,6 +74,8 @@ async def inspect_link(payload: InspectRequest) -> dict:
         if payload.mode == "video":
             return await inspect_video_url(payload.url)
         meta = await inspect_audio_url(payload.url)
+        if meta.service in ("youtube_music", "youtube") and meta.source_url:
+            schedule_audio_prefetch(meta.source_url)
         return meta.to_dict()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

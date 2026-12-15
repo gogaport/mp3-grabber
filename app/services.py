@@ -189,7 +189,7 @@ def resolve_yt_cookies_file() -> str | None:
     return None
 
 
-def _yt_dlp_base_opts() -> dict[str, Any]:
+def _yt_dlp_base_opts(yt_clients: list[str] | None = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -200,9 +200,27 @@ def _yt_dlp_base_opts() -> dict[str, Any]:
     cookies = resolve_yt_cookies_file()
     if cookies:
         opts["cookiefile"] = cookies
-        # tv_samsung supports cookies without a PO token and unlocks 2K/4K streams that tv_downgraded/HLS cap at 1080p.
-        opts["extractor_args"] = {"youtube": {"player_client": ["tv_samsung", "tv_downgraded", "web"]}}
+        # Run a single fast 4K-capable client first to avoid 3x Deno/JS overhead on low-CPU servers.
+        clients = yt_clients or ["tv_samsung"]
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
     return opts
+
+
+def _extract_info_with_client_fallback(url: str) -> dict[str, Any]:
+    """Try fast single-client yt-dlp extraction first; fall back to secondary clients only on error."""
+    try:
+        with yt_dlp.YoutubeDL(_yt_dlp_base_opts(["tv_samsung"])) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info:
+                return info
+    except Exception:
+        if not resolve_yt_cookies_file():
+            raise
+    with yt_dlp.YoutubeDL(_yt_dlp_base_opts(["tv_downgraded", "web"])) as ydl:
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            raise ValueError("Не удалось получить информацию о треке или видео.")
+        return info
 
 
 def _extract_meta_tag(page_html: str, prop: str) -> str:
@@ -579,14 +597,68 @@ def _pick_best_thumbnail(info: dict[str, Any], service: str) -> str:
     return thumb
 
 
+def extract_youtube_video_id(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().replace("www.", "")
+    if host == "youtu.be":
+        return parsed.path.strip("/").split("/")[0]
+    qs_v = (parse_qs(parsed.query).get("v") or [""])[0]
+    if qs_v:
+        return qs_v
+    m = re.search(r"/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,})", parsed.path)
+    return m.group(1) if m else ""
+
+
+async def fetch_youtube_oembed_metadata(url: str, service: str) -> TrackMetadata | None:
+    """Fast (~0.3s) metadata lookup via YouTube oEmbed, skipping yt-dlp/Deno during audio inspect."""
+    vid = extract_youtube_video_id(url)
+    if not vid:
+        return None
+    canonical = f"https://www.youtube.com/watch?v={vid}"
+    try:
+        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": BROWSER_UA}) as client:
+            resp = await client.get("https://www.youtube.com/oembed", params={"url": canonical, "format": "json"})
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            raw_title = (data.get("title") or "").strip()
+            author = clean_artist_name(data.get("author_name") or "")
+            if not raw_title:
+                return None
+
+            # Pick crisp cover thumbnail (maxres -> sd -> oEmbed thumbnail)
+            cover_url = data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            for variant in ("maxresdefault.jpg", "sddefault.jpg"):
+                candidate = f"https://i.ytimg.com/vi/{vid}/{variant}"
+                head = await client.head(candidate)
+                if head.status_code == 200:
+                    cover_url = candidate
+                    break
+
+            if service == "youtube":
+                artist, title = split_artist_title(raw_title, fallback_artist=author)
+            else:
+                artist, title = author, clean_track_title(raw_title)
+
+            return TrackMetadata(
+                service=service,
+                service_label=SERVICE_LABELS.get(service, "YouTube"),
+                title=title,
+                artist=artist,
+                album="",
+                duration=None,
+                cover_url=cover_url,
+                source_url=canonical,
+                track_id=vid,
+            )
+    except Exception:
+        return None
+
+
 def _extract_ytdlp_audio_sync(url: str, service: str) -> TrackMetadata:
-    opts = _yt_dlp_base_opts()
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        if not info:
-            raise ValueError("Не удалось получить информацию о треке.")
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
+    info = _extract_info_with_client_fallback(url)
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
 
     raw_title = info.get("track") or info.get("title") or ""
     artists_list = info.get("artists")
@@ -630,6 +702,10 @@ async def inspect_audio_url(raw_url: str) -> TrackMetadata:
         return await fetch_apple_music_metadata(url)
     if service == "deezer":
         return await fetch_deezer_metadata(url)
+    if service in ("youtube_music", "youtube"):
+        fast_meta = await fetch_youtube_oembed_metadata(url, service)
+        if fast_meta:
+            return fast_meta
 
     return await asyncio.to_thread(_extract_ytdlp_audio_sync, url, service)
 
@@ -669,13 +745,9 @@ def _classify_video_tier(fmt: dict[str, Any]) -> int | None:
 
 
 def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
-    opts = _yt_dlp_base_opts()
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-        if not info:
-            raise ValueError("Не удалось получить информацию о видео.")
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
+    info = _extract_info_with_client_fallback(url)
+    if "entries" in info and info["entries"]:
+        info = info["entries"][0]
 
     formats = info.get("formats") or []
     best_audio_size = 0

@@ -275,4 +275,18 @@ def test_video_tier_classification_2k_4k_ultrawide_and_shorts():
     assert _classify_video_tier({"width": 1080, "height": 1920, "format_note": ""}) == 1080
 
 
+def test_youtube_id_and_stream_cache():
+    from app.media import _get_cached_stream, _store_cached_stream
+    from app.services import extract_youtube_video_id
+
+    assert extract_youtube_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM") == "dQw4w9WgXcQ"
+    assert extract_youtube_video_id("https://youtu.be/V9zKi9puP7U?si=abc") == "V9zKi9puP7U"
+    assert extract_youtube_video_id("https://www.youtube.com/shorts/abcDEF12345") == "abcDEF12345"
+
+    _store_cached_stream("https://www.youtube.com/watch?v=test1", "https://cdn.example/audio", {"User-Agent": "ua"})
+    hit = _get_cached_stream("https://www.youtube.com/watch?v=test1")
+    assert hit == ("https://cdn.example/audio", {"User-Agent": "ua"})
+
+
+
 
