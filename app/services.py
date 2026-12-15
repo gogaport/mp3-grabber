@@ -652,13 +652,15 @@ def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
     height_sizes: dict[int, int] = {}
     for f in formats:
         h = f.get("height")
+        w = f.get("width")
         vcodec = f.get("vcodec")
         if not h or not vcodec or vcodec == "none":
             continue
+        tier_val = min(w, h) if w else h
         sz = f.get("filesize") or f.get("filesize_approx") or 0
-        # Prefer larger/better stream estimate for a given height
-        if h not in height_sizes or (sz and sz > height_sizes[h]):
-            height_sizes[h] = sz
+        # Prefer larger/better stream estimate for a given resolution tier
+        if tier_val not in height_sizes or (sz and sz > height_sizes[tier_val]):
+            height_sizes[tier_val] = sz
 
     available_qualities: list[dict[str, Any]] = []
     for tier_height, label in VIDEO_QUALITY_TIERS:

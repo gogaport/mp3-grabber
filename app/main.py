@@ -59,6 +59,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "ffmpeg": shutil.which("ffmpeg") is not None,
+        "deno": shutil.which("deno") is not None,
         "yandex_direct": bool(os.getenv("YANDEX_MUSIC_TOKEN", "").strip()),
         "yt_cookies": resolve_yt_cookies_file() is not None,
         "spotify_api": bool(
