@@ -54,6 +54,53 @@ PENALTY_KEYWORDS = (
 VALID_BITRATES = {128, 192, 256, 320}
 VALID_VIDEO_QUALITIES = {360, 480, 720, 1080, 1440, 2160}
 
+# Server safety limits (override via env vars on larger servers).
+MAX_AUDIO_DURATION_SEC = int(os.getenv("MAX_AUDIO_DURATION_SEC", "1800"))  # 30 min
+MAX_AUDIO_SIZE_MB = int(os.getenv("MAX_AUDIO_SIZE_MB", "150"))
+MAX_VIDEO_DURATION_SEC = int(os.getenv("MAX_VIDEO_DURATION_SEC", "7200"))  # 2 hours
+MAX_VIDEO_SIZE_MB = int(os.getenv("MAX_VIDEO_SIZE_MB", "1500"))  # 1.5 GB
+MAX_CONCURRENT_DOWNLOADS = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2")))
+_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+
+def _format_limit_duration(sec: int) -> str:
+    if sec >= 3600 and sec % 3600 == 0:
+        return f"{sec // 3600} ч"
+    return f"{max(1, sec // 60)} мин"
+
+
+def _format_limit_size(mb: int) -> str:
+    if mb >= 1024:
+        return f"{mb / 1024:.1f} ГБ"
+    return f"{mb} МБ"
+
+
+def _make_limit_filter(max_duration_sec: int, max_size_mb: int, kind: str):
+    """yt-dlp match_filter that aborts before downloading if media is live, too long, or too large."""
+    max_bytes = max_size_mb * 1024 * 1024
+
+    def _check(info: dict[str, Any], *, incomplete: bool = False):
+        if info.get("is_live"):
+            raise ValueError("Прямые трансляции нельзя скачать.")
+        dur = info.get("duration")
+        if dur and max_duration_sec > 0 and float(dur) > max_duration_sec:
+            label = "Трек" if kind == "audio" else "Видео"
+            raise ValueError(
+                f"{label} слишком длинн{'ый' if kind == 'audio' else 'ое'} "
+                f"(лимит сервера — {_format_limit_duration(max_duration_sec)})."
+            )
+        req_formats = info.get("requested_formats") or [info]
+        total_est = sum(int(f.get("filesize") or f.get("filesize_approx") or 0) for f in req_formats)
+        if total_est and total_est > max_bytes:
+            hint = " Попробуйте выбрать качество пониже." if kind == "video" else ""
+            raise ValueError(
+                f"Файл превышает лимит сервера ({_format_limit_size(max_size_mb)}).{hint}"
+            )
+        return None
+
+    return _check
+
+
 # Small in-memory cache of resolved direct audio stream URLs (15 min TTL) so download skips a second yt-dlp/Deno run.
 _STREAM_CACHE_TTL_SEC = 900.0
 _STREAM_CACHE_MAX = 32
@@ -420,19 +467,28 @@ async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitra
     stream_url, headers = cached
     raw_path = tmp_dir / "raw_audio"
     mp3_path = tmp_dir / "track.mp3"
+    max_bytes = MAX_AUDIO_SIZE_MB * 1024 * 1024
     try:
         async with httpx.AsyncClient(timeout=90.0, headers=headers, follow_redirects=True) as client:
             async with client.stream("GET", stream_url) as resp:
                 if resp.status_code != 200:
                     _AUDIO_STREAM_CACHE.pop(source_url, None)
                     return None
+                written = 0
                 with raw_path.open("wb") as fh:
                     async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise ValueError(
+                                f"Файл превышает лимит сервера ({_format_limit_size(MAX_AUDIO_SIZE_MB)})."
+                            )
                         fh.write(chunk)
         if raw_path.stat().st_size < 10_000:
             return None
         await asyncio.to_thread(_encode_to_mp3_sync, raw_path, mp3_path, bitrate)
         return mp3_path
+    except ValueError:
+        raise
     except Exception:
         _AUDIO_STREAM_CACHE.pop(source_url, None)
         return None
@@ -446,6 +502,8 @@ def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -
             **_yt_dlp_common_opts(clients),
             "format": "bestaudio/best",
             "outtmpl": out_tmpl,
+            "max_filesize": MAX_AUDIO_SIZE_MB * 1024 * 1024,
+            "match_filter": _make_limit_filter(MAX_AUDIO_DURATION_SEC, MAX_AUDIO_SIZE_MB, "audio"),
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -466,6 +524,8 @@ def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -
 
     try:
         return _run(["tv_samsung"])
+    except ValueError:
+        raise
     except Exception:
         if not resolve_yt_cookies_file():
             raise
@@ -488,77 +548,92 @@ async def download_tagged_mp3(
     clean_url = validate_url(url)
     resolved_service = service or detect_service(clean_url)
     bitrate = bitrate if bitrate in VALID_BITRATES else 320
+    if duration and MAX_AUDIO_DURATION_SEC > 0 and duration > MAX_AUDIO_DURATION_SEC:
+        raise ValueError(
+            f"Трек слишком длинный (лимит сервера — {_format_limit_duration(MAX_AUDIO_DURATION_SEC)})."
+        )
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_audio_"))
-    try:
-        mp3_path = tmp_dir / "track.mp3"
-        audio_origin = resolved_service
+    async with _DOWNLOAD_SEMAPHORE:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_audio_"))
+        try:
+            mp3_path = tmp_dir / "track.mp3"
+            audio_origin = resolved_service
 
-        if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
-            audio_origin = "yandex_direct"
-        elif resolved_service in ("spotify", "yandex", "apple_music", "deezer"):
-            downloaded = False
-            odesli_links = await _lookup_odesli_links(clean_url)
-            for platform_key, origin_label in (
-                ("youtubeMusic", "odesli_youtube_music"),
-                ("youtube", "odesli_youtube"),
-                ("soundcloud", "odesli_soundcloud"),
-            ):
-                matched_url = odesli_links.get(platform_key)
-                if not matched_url:
-                    continue
-                try:
-                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
-                    audio_origin = origin_label
-                    downloaded = True
-                    break
-                except Exception:
-                    continue
-
-            if not downloaded:
-                try:
-                    yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
-                    audio_origin = "youtube_match"
-                except Exception as yt_err:
-                    # Fallback to SoundCloud when YouTube misses or requires cookies on cloud server IPs.
+            if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
+                audio_origin = "yandex_direct"
+            elif resolved_service in ("spotify", "yandex", "apple_music", "deezer"):
+                downloaded = False
+                odesli_links = await _lookup_odesli_links(clean_url)
+                for platform_key, origin_label in (
+                    ("youtubeMusic", "odesli_youtube_music"),
+                    ("youtube", "odesli_youtube"),
+                    ("soundcloud", "odesli_soundcloud"),
+                ):
+                    matched_url = odesli_links.get(platform_key)
+                    if not matched_url:
+                        continue
                     try:
-                        sc_url = await asyncio.to_thread(_find_best_soundcloud_audio_url_sync, artist, title, duration)
-                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
-                        audio_origin = "soundcloud_match"
+                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
+                        audio_origin = origin_label
+                        downloaded = True
+                        break
+                    except ValueError:
+                        raise
                     except Exception:
-                        if _is_youtube_auth_error(yt_err):
-                            raise RuntimeError(
-                                "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
-                                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-                            ) from yt_err
-                        raise yt_err
-        else:
-            cached_mp3 = await _try_download_from_cached_stream(clean_url, tmp_dir, bitrate)
-            if cached_mp3 is not None:
-                mp3_path = cached_mp3
-                audio_origin = f"{resolved_service}_cached"
+                        continue
+
+                if not downloaded:
+                    try:
+                        yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
+                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+                        audio_origin = "youtube_match"
+                    except ValueError:
+                        raise
+                    except Exception as yt_err:
+                        # Fallback to SoundCloud when YouTube misses or requires cookies on cloud server IPs.
+                        try:
+                            sc_url = await asyncio.to_thread(
+                                _find_best_soundcloud_audio_url_sync, artist, title, duration
+                            )
+                            mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
+                            audio_origin = "soundcloud_match"
+                        except ValueError:
+                            raise
+                        except Exception:
+                            if _is_youtube_auth_error(yt_err):
+                                raise RuntimeError(
+                                    "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
+                                    "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                                ) from yt_err
+                            raise yt_err
             else:
-                try:
-                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
-                except Exception as exc:
-                    if _is_youtube_auth_error(exc):
-                        raise RuntimeError(
-                            "YouTube запросил авторизацию с IP сервера. "
-                            "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-                        ) from exc
-                    raise
+                cached_mp3 = await _try_download_from_cached_stream(clean_url, tmp_dir, bitrate)
+                if cached_mp3 is not None:
+                    mp3_path = cached_mp3
+                    audio_origin = f"{resolved_service}_cached"
+                else:
+                    try:
+                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
+                    except ValueError:
+                        raise
+                    except Exception as exc:
+                        if _is_youtube_auth_error(exc):
+                            raise RuntimeError(
+                                "YouTube запросил авторизацию с IP сервера. "
+                                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                            ) from exc
+                        raise
 
-        cover_bytes = custom_cover_bytes
-        if not cover_bytes and cover_url:
-            cover_bytes = await _fetch_cover_bytes(cover_url)
+            cover_bytes = custom_cover_bytes
+            if not cover_bytes and cover_url:
+                cover_bytes = await _fetch_cover_bytes(cover_url)
 
-        await asyncio.to_thread(tag_mp3, mp3_path, title, artist, album, cover_bytes)
-        filename = build_audio_filename(artist, title, "mp3")
-        return tmp_dir, mp3_path, filename, audio_origin
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+            await asyncio.to_thread(tag_mp3, mp3_path, title, artist, album, cover_bytes)
+            filename = build_audio_filename(artist, title, "mp3")
+            return tmp_dir, mp3_path, filename, audio_origin
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
 
 TIER_MAX_LONG = {
@@ -603,6 +678,8 @@ def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[P
             "format": fmt,
             "outtmpl": out_tmpl,
             "merge_output_format": "mp4",
+            "max_filesize": MAX_VIDEO_SIZE_MB * 1024 * 1024,
+            "match_filter": _make_limit_filter(MAX_VIDEO_DURATION_SEC, MAX_VIDEO_SIZE_MB, "video"),
             "postprocessor_args": {
                 "merger": ["-movflags", "+faststart"],
             },
@@ -621,6 +698,8 @@ def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[P
 
     try:
         return _run(["tv_samsung"])
+    except ValueError:
+        raise
     except Exception:
         if not resolve_yt_cookies_file():
             raise
@@ -635,16 +714,20 @@ async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Pat
         raise ValueError("Для скачивания MP4 нужна ссылка на YouTube.")
 
     q = quality if quality in VALID_VIDEO_QUALITIES else 1080
-    tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_video_"))
-    try:
-        mp4_path, title = await asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir)
-        filename = build_video_filename(title, q, "mp4")
-        return tmp_dir, mp4_path, filename
-    except Exception as exc:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        if _is_youtube_auth_error(exc):
-            raise RuntimeError(
-                "YouTube запросил авторизацию с IP сервера. "
-                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-            ) from exc
-        raise
+    async with _DOWNLOAD_SEMAPHORE:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_video_"))
+        try:
+            mp4_path, title = await asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir)
+            filename = build_video_filename(title, q, "mp4")
+            return tmp_dir, mp4_path, filename
+        except ValueError:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        except Exception as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if _is_youtube_auth_error(exc):
+                raise RuntimeError(
+                    "YouTube запросил авторизацию с IP сервера. "
+                    "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                ) from exc
+            raise

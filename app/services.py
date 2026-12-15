@@ -886,16 +886,22 @@ def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
     heights = [q["height"] for q in available_qualities]
     default_quality = 1080 if 1080 in heights else min(heights, key=lambda h: abs(h - 1080))
 
+    max_video_duration = int(os.getenv("MAX_VIDEO_DURATION_SEC", "7200"))
+    max_video_size_mb = int(os.getenv("MAX_VIDEO_SIZE_MB", "1500"))
+
     return {
         "service": "youtube",
         "service_label": "YouTube",
         "title": info.get("title") or "YouTube Video",
         "channel": info.get("channel") or info.get("uploader") or "",
         "duration": int(info["duration"]) if info.get("duration") else None,
+        "is_live": bool(info.get("is_live")),
         "thumbnail": info.get("thumbnail") or "",
         "source_url": info.get("webpage_url") or url,
         "qualities": available_qualities,
         "default_quality": default_quality,
+        "max_video_duration_sec": max_video_duration,
+        "max_video_size_mb": max_video_size_mb,
     }
 
 

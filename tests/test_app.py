@@ -329,6 +329,37 @@ def test_yandex_og_and_track_parsing():
     assert obj_meta.duration == 136
 
 
+def test_server_safety_limits_reject_huge_media():
+    from app.media import _make_limit_filter
+
+    video_filter = _make_limit_filter(7200, 1500, "video")
+    # 94-hour Minecraft let's play -> rejected immediately
+    with pytest.raises(ValueError, match="слишком длинное"):
+        video_filter({"duration": 94 * 3600 + 31 * 60, "filesize": 100 * 1024 * 1024 * 1024})
+    # 1-hour 4K video weighing 3 GB -> rejected by size limit
+    with pytest.raises(ValueError, match="превышает лимит"):
+        video_filter({"duration": 3600, "filesize": 3000 * 1024 * 1024})
+    # Live stream -> rejected
+    with pytest.raises(ValueError, match="Прямые трансляции"):
+        video_filter({"is_live": True})
+    # Normal 10-min 1080p video -> passes
+    assert video_filter({"duration": 600, "filesize": 120 * 1024 * 1024}) is None
+
+    # Oversized audio rejected at API level before downloading
+    resp = client.post(
+        "/api/download/mp3",
+        data={
+            "url": "https://www.youtube.com/watch?v=HRbW75fYLvo",
+            "title": "майнкрафт летс плей серия 1",
+            "artist": "kriper2004",
+            "duration": str(94 * 3600),
+        },
+    )
+    assert resp.status_code == 400
+    assert "слишком длинный" in resp.json()["detail"]
+
+
+
 
 
 

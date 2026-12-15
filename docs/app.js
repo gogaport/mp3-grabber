@@ -257,6 +257,45 @@
     els.audioResult.classList.remove("hidden");
   }
 
+  function formatSizeMb(mb) {
+    if (!mb || !Number.isFinite(mb)) return "MP4";
+    if (mb >= 1024) return `~${(mb / 1024).toFixed(1)} GB`;
+    return `~${mb} MB`;
+  }
+
+  function updateVideoLimitState() {
+    const data = state.videoData;
+    if (!data) return;
+    const maxDur = data.max_video_duration_sec || 7200;
+    const maxMb = data.max_video_size_mb || 1500;
+    const activeQ = (data.qualities || []).find((q) => q.height === state.selectedQuality);
+
+    if (data.is_live) {
+      els.downloadMp4Btn.disabled = true;
+      setStatus(els.videoStatus, "Прямые трансляции нельзя скачать.", "err");
+      return;
+    }
+    if (data.duration && maxDur > 0 && data.duration > maxDur) {
+      els.downloadMp4Btn.disabled = true;
+      const hrs = Math.round(maxDur / 3600);
+      setStatus(els.videoStatus, `Видео слишком длинное — лимит сервера ${hrs} ч.`, "err");
+      return;
+    }
+    if (activeQ?.est_size_mb && maxMb > 0 && activeQ.est_size_mb > maxMb) {
+      els.downloadMp4Btn.disabled = true;
+      const limitStr = maxMb >= 1024 ? `${(maxMb / 1024).toFixed(1)} ГБ` : `${maxMb} МБ`;
+      setStatus(
+        els.videoStatus,
+        `Выбранное качество (${formatSizeMb(activeQ.est_size_mb)}) превышает лимит сервера (${limitStr}). Выберите качество пониже.`,
+        "err"
+      );
+      return;
+    }
+
+    els.downloadMp4Btn.disabled = false;
+    setStatus(els.videoStatus, "");
+  }
+
   function renderVideoResult(data) {
     state.videoData = data;
     state.selectedQuality = data.default_quality || 1080;
@@ -282,7 +321,7 @@
       btn.dataset.height = String(q.height);
       btn.innerHTML = `
         <span class="quality-title">${q.label}</span>
-        <span class="quality-sub">${q.est_size_mb ? `~${q.est_size_mb} MB` : "MP4"}</span>
+        <span class="quality-sub">${formatSizeMb(q.est_size_mb)}</span>
       `;
       btn.addEventListener("click", () => {
         state.selectedQuality = q.height;
@@ -290,13 +329,14 @@
           el.classList.toggle("selected", el === btn);
         });
         els.videoFormatSummary.textContent = `MP4 · ${q.label}`;
+        updateVideoLimitState();
       });
       els.qualityGrid.appendChild(btn);
     }
 
     const activeQ = (data.qualities || []).find((q) => q.height === state.selectedQuality);
     els.videoFormatSummary.textContent = `MP4 · ${activeQ ? activeQ.label : `${state.selectedQuality}p`}`;
-    setStatus(els.videoStatus, "");
+    updateVideoLimitState();
     els.audioResult.classList.add("hidden");
     els.videoResult.classList.remove("hidden");
   }
