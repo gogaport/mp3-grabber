@@ -1267,24 +1267,120 @@ def _extract_ytdlp_collection_sync(url: str, service: str, collection_type: str)
     )
 
 
+_SEARCH_STOPWORDS = frozenset({"ft", "feat", "featuring", "prod", "by", "x", "and", "the", "от", "и"})
+
+
+def _search_tokens(text: str) -> list[str]:
+    norm = text.lower().replace("ё", "е")
+    tokens = re.findall(r"[0-9a-zа-я]+", norm)
+    filtered = [t for t in tokens if t not in _SEARCH_STOPWORDS]
+    return filtered or tokens
+
+
+def _text_match_score(query: str, artist: str, title: str) -> float:
+    """Return fraction (0..1) of meaningful query tokens matched in candidate artist + title."""
+    q_tokens = _search_tokens(query)
+    if not q_tokens:
+        return 0.0
+    hay_str = f"{artist} {title}".lower().replace("ё", "е")
+    hay_tokens = set(_search_tokens(hay_str))
+    matched = sum(
+        1 for tok in q_tokens if tok in hay_tokens or (len(tok) >= 4 and tok in hay_str)
+    )
+    return matched / len(q_tokens)
+
+
+def _search_soundcloud_track_sync(query: str) -> TrackMetadata | None:
+    """Search SoundCloud via yt-dlp scsearch5 (fallback for unreleased/indie demos)."""
+    opts = {
+        **_yt_dlp_base_opts(),
+        "noplaylist": False,
+        "extract_flat": "in_playlist",
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"scsearch5:{query}", download=False)
+    except Exception:
+        return None
+
+    entries = [e for e in (info or {}).get("entries") or [] if isinstance(e, dict)]
+    if not entries:
+        return None
+
+    best_entry: dict[str, Any] | None = None
+    best_score = -1.0
+    for idx, entry in enumerate(entries):
+        raw_title = (entry.get("title") or "").strip()
+        if not raw_title:
+            continue
+        uploader = clean_artist_name(entry.get("uploader") or entry.get("channel") or "")
+        score = _text_match_score(query, uploader, raw_title) - idx * 0.01
+        if score > best_score:
+            best_score = score
+            best_entry = entry
+
+    if not best_entry:
+        return None
+
+    sc_url = best_entry.get("webpage_url") or best_entry.get("url") or ""
+    if not sc_url.startswith(("http://", "https://")):
+        return None
+
+    raw_title = (best_entry.get("title") or "").strip()
+    uploader = clean_artist_name(best_entry.get("uploader") or best_entry.get("channel") or "")
+    artist, title = split_artist_title(raw_title, fallback_artist=uploader)
+    cover = _pick_best_thumbnail(best_entry, "soundcloud")
+    duration = int(best_entry["duration"]) if best_entry.get("duration") else None
+
+    # Flat SoundCloud search sometimes omits artwork; fetch full track metadata once if cover is missing.
+    if not cover:
+        try:
+            full = _extract_ytdlp_audio_sync(sc_url, "soundcloud")
+            full.service_label = "Поиск · SoundCloud"
+            return full
+        except Exception:
+            pass
+
+    return TrackMetadata(
+        service="soundcloud",
+        service_label="Поиск · SoundCloud",
+        title=title or raw_title or query,
+        artist=artist,
+        album="",
+        duration=duration,
+        cover_url=cover,
+        source_url=sc_url,
+        track_id=str(best_entry.get("id") or ""),
+    )
+
+
 async def search_track_by_text(query: str) -> TrackMetadata:
-    """Search clean track metadata & 600px cover by plain text ('Artist - Title') via Deezer/iTunes."""
+    """Search track metadata & cover by plain text ('Artist - Title'): Deezer -> Apple Music -> SoundCloud."""
     q = query.strip()[:200]
     if len(q) < 2:
         raise ValueError("Введите ссылку или название трека (например, «Исполнитель – Название»).")
 
+    best_fallback: tuple[float, TrackMetadata] | None = None
+
+    def _consider(candidate: TrackMetadata) -> TrackMetadata | None:
+        nonlocal best_fallback
+        score = _text_match_score(q, candidate.artist, candidate.title)
+        if score >= 0.75:
+            return candidate
+        if best_fallback is None or score > best_fallback[0]:
+            best_fallback = (score, candidate)
+        return None
+
     async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": BROWSER_UA}) as client:
         # 1. Deezer public search (large international + RU catalog, high-res covers, zero auth).
         try:
-            resp = await client.get("https://api.deezer.com/search", params={"q": q, "limit": 1})
+            resp = await client.get("https://api.deezer.com/search", params={"q": q, "limit": 3})
             if resp.status_code == 200:
-                items = resp.json().get("data") or []
-                if items:
-                    item = items[0]
+                for item in resp.json().get("data") or []:
                     tid = str(item.get("id") or "")
                     album = item.get("album") or {}
                     cover = album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or ""
-                    return TrackMetadata(
+                    cand = TrackMetadata(
                         service="deezer",
                         service_label="Поиск · Deezer",
                         title=(item.get("title") or "").strip() or q,
@@ -1292,25 +1388,26 @@ async def search_track_by_text(query: str) -> TrackMetadata:
                         album=(album.get("title") or "").strip(),
                         duration=item.get("duration"),
                         cover_url=cover,
-                        source_url=f"https://www.deezer.com/track/{tid}" if tid else f"https://www.deezer.com/search/{q}",
+                        source_url=f"https://www.deezer.com/track/{tid}" if tid else "https://www.deezer.com/",
                         track_id=tid,
                     )
+                    exact = _consider(cand)
+                    if exact is not None:
+                        return exact
         except Exception:
             pass
 
-        # 2. iTunes public search fallback.
+        # 2. iTunes / Apple Music public search fallback.
         try:
             resp = await client.get(
                 "https://itunes.apple.com/search",
-                params={"term": q, "entity": "song", "limit": 1, "country": "ru"},
+                params={"term": q, "entity": "song", "limit": 3, "country": "ru"},
             )
             if resp.status_code == 200:
-                items = resp.json().get("results") or []
-                if items:
-                    item = items[0]
+                for item in resp.json().get("results") or []:
                     dur_ms = item.get("trackTimeMillis")
                     artwork = (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
-                    return TrackMetadata(
+                    cand = TrackMetadata(
                         service="apple_music",
                         service_label="Поиск · Apple Music",
                         title=(item.get("trackName") or "").strip() or q,
@@ -1321,8 +1418,21 @@ async def search_track_by_text(query: str) -> TrackMetadata:
                         source_url=item.get("trackViewUrl") or "https://music.apple.com/",
                         track_id=str(item.get("trackId") or ""),
                     )
+                    exact = _consider(cand)
+                    if exact is not None:
+                        return exact
         except Exception:
             pass
+
+    # 3. SoundCloud fallback (for unreleased demos / underground tracks missing from official catalogs).
+    sc_meta = await asyncio.to_thread(_search_soundcloud_track_sync, q)
+    if sc_meta is not None:
+        sc_score = _text_match_score(q, sc_meta.artist, sc_meta.title)
+        if best_fallback is None or sc_score >= best_fallback[0]:
+            return sc_meta
+
+    if best_fallback is not None:
+        return best_fallback[1]
 
     raise ValueError(f"По запросу «{q}» трек не найден. Попробуйте уточнить исполнителя и название.")
 

@@ -523,6 +523,71 @@ def test_yandex_proxy_and_text_search_routing(monkeypatch: pytest.MonkeyPatch):
     assert bad_resp.status_code == 400
 
 
+def test_text_search_falls_back_to_soundcloud_for_unreleased_demos(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from app.services import TrackMetadata, _text_match_score, search_track_by_text
+
+    assert _text_match_score("королевский 17 - faustian bargain", "королевский 17", "faustian bargain") == 1.0
+    assert _text_match_score("королевский 17 - faustian bargain", "Some Random Band", "Faustian Bargain") == 0.5
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            if "api.deezer.com" in url:
+                return FakeResp(
+                    {
+                        "data": [
+                            {
+                                "id": 999,
+                                "title": "Faustian Bargain",
+                                "artist": {"name": "Unrelated Band"},
+                                "album": {"title": "Other", "cover_xl": ""},
+                                "duration": 200,
+                            }
+                        ]
+                    }
+                )
+            return FakeResp({"results": []})
+
+    monkeypatch.setattr("app.services.httpx.AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(
+        "app.services._search_soundcloud_track_sync",
+        lambda q: TrackMetadata(
+            service="soundcloud",
+            service_label="Поиск · SoundCloud",
+            title="faustian bargain",
+            artist="королевский 17",
+            album="",
+            duration=145,
+            cover_url="https://i1.sndcdn.com/artworks-demo-t500x500.jpg",
+            source_url="https://soundcloud.com/korolevsky17/faustian-bargain",
+            track_id="777",
+        ),
+    )
+
+    result = asyncio.run(search_track_by_text("королевский 17 - faustian bargain"))
+    assert result.service == "soundcloud"
+    assert result.artist == "королевский 17"
+    assert result.title == "faustian bargain"
+    assert "soundcloud.com" in result.source_url
+
+
 
 
 
