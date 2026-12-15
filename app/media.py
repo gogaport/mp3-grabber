@@ -102,7 +102,8 @@ async def _try_yandex_direct_mp3(track_id: str, out_path: Path) -> bool:
         return False
 
     headers = {
-        "User-Agent": BROWSER_UA,
+        "User-Agent": "Yandex-Music-API",
+        "X-Yandex-Music-Client": "YandexMusicAndroid/24023621",
         "Authorization": f"OAuth {token}",
     }
     try:

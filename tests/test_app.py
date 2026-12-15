@@ -298,6 +298,38 @@ def test_rejects_unrelated_podcast_and_prefers_real_track():
     assert track_score > 50
 
 
+def test_yandex_og_and_track_parsing():
+    from app.services import _parse_yandex_og_tags, _parse_yandex_track_obj
+
+    valid_html = (
+        '<meta property="og:title" content="Группа крови — Кино. Слушать онлайн на Яндекс Музыке">'
+        '<meta property="og:image" content="//avatars.yandex.net/get-music-content/1/2/%%">'
+    )
+    meta = _parse_yandex_og_tags(valid_html, "https://music.yandex.ru/track/123", "123")
+    assert meta is not None
+    assert meta.title == "Группа крови"
+    assert meta.artist == "Кино"
+    assert meta.cover_url == "https://avatars.yandex.net/get-music-content/1/2/600x600"
+
+    captcha_html = '<meta property="og:title" content="Вы не робот? — Яндекс Музыка">'
+    assert _parse_yandex_og_tags(captcha_html, "https://music.yandex.ru/track/123", "123") is None
+
+    obj_meta = _parse_yandex_track_obj(
+        {
+            "title": "ADRENACHROME",
+            "artists": [{"name": "CODE80"}, {"name": "ALLME"}],
+            "albums": [{"title": "Single", "coverUri": "avatars.yandex.net/get-music-content/1/2/%%"}],
+            "durationMs": 136000,
+        },
+        "https://music.yandex.ru/track/999",
+        "999",
+    )
+    assert obj_meta is not None
+    assert obj_meta.artist == "CODE80, ALLME"
+    assert obj_meta.duration == 136
+
+
+
 
 
 
