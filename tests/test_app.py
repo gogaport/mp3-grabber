@@ -378,6 +378,29 @@ def test_server_safety_limits_reject_huge_media():
     assert "слишком длинный" in resp2.json()["detail"]
 
 
+def test_cover_upload_security_rejects_non_images_and_private_ips():
+    # Executable / EICAR / SVG uploaded as cover image -> rejected immediately with 400
+    for name, payload, ctype in (
+        ("evil.exe", b"MZ\x90\x00\x03\x00fake-pe-binary", "application/octet-stream"),
+        ("xss.svg", b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>', "image/svg+xml"),
+        ("eicar.png", b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*", "image/png"),
+    ):
+        resp = client.post(
+            "/api/download/mp3",
+            data={"url": "https://soundcloud.com/a/b", "title": "Test", "artist": "Art"},
+            files={"cover_file": (name, payload, ctype)},
+        )
+        assert resp.status_code == 400
+        assert "изображение" in resp.json()["detail"]
+
+    # Private RFC1918 IP SSRF blocked
+    with pytest.raises(ValueError):
+        validate_url("http://10.0.0.1/admin")
+    with pytest.raises(ValueError):
+        validate_url("http://192.168.1.1/")
+
+
+
 
 
 

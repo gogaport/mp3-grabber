@@ -86,15 +86,24 @@ class TrackMetadata:
 
 
 def validate_url(raw_url: str) -> str:
+    import ipaddress
+
     url = raw_url.strip()
-    if not url or url.startswith("-"):
+    if not url or url.startswith("-") or len(url) > 2048:
         raise ValueError("Введите корректную ссылку (http:// или https://).")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Ссылка должна начинаться с http:// или https://.")
     host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith("169.254."):
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError("Локальные адреса не поддерживаются.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            raise ValueError("Локальные адреса не поддерживаются.")
+    except ValueError as exc:
+        if "Локальные" in str(exc):
+            raise
     return url
 
 

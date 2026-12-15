@@ -21,7 +21,7 @@ from app.services import (
     is_safe_cover_url,
     resolve_yt_cookies_file,
 )
-from app.tagger import content_disposition_header
+from app.tagger import content_disposition_header, prepare_square_cover
 
 load_dotenv()
 
@@ -127,7 +127,18 @@ async def api_download_mp3(
         if len(raw) > MAX_UPLOAD_COVER_BYTES:
             raise HTTPException(status_code=413, detail="Файл обложки слишком большой (максимум 10 МБ).")
         if raw:
-            custom_cover_bytes = raw
+            try:
+                # Validate & re-encode at the trust boundary so fake/malicious files fail immediately.
+                custom_cover_bytes = prepare_square_cover(raw)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Файл обложки не похож на корректное изображение (нужен JPEG, PNG или WebP).",
+                ) from exc
+
+    title = title[:200]
+    artist = artist[:200]
+    album = album[:200]
 
     try:
         tmp_dir, mp3_path, filename, audio_origin = await download_tagged_mp3(

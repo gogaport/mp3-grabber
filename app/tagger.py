@@ -10,11 +10,18 @@ from PIL import Image, ImageOps
 
 INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 MULTISPACE_RE = re.compile(r"\s+")
+ALLOWED_COVER_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "BMP"}
+
+# Cap decoded pixels to 25MP (~5000x5000) so decompression-bomb PNGs cannot OOM a 512MB container.
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 
 def prepare_square_cover(image_bytes: bytes, max_size: int = 600) -> bytes:
-    """Center-crop cover art to 1:1 square JPEG so Telegram renders a clean circular artwork."""
+    """Validate and re-encode cover art as a clean 1:1 square JPEG (strips metadata/polyglots)."""
     with Image.open(io.BytesIO(image_bytes)) as img:
+        if img.format not in ALLOWED_COVER_FORMATS:
+            raise ValueError("Неподдерживаемый формат обложки (нужен JPEG, PNG или WebP).")
+        img.load()
         img = ImageOps.exif_transpose(img)
         if img.mode in ("RGBA", "LA", "P"):
             rgba = img.convert("RGBA")
