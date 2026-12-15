@@ -16,6 +16,7 @@ from starlette.background import BackgroundTask
 from app.media import download_tagged_mp3, download_youtube_mp4, schedule_audio_prefetch
 from app.services import (
     BROWSER_UA,
+    get_yandex_proxy,
     inspect_audio_url,
     inspect_video_url,
     is_safe_cover_url,
@@ -61,6 +62,7 @@ async def health() -> dict:
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "deno": shutil.which("deno") is not None,
         "yandex_direct": bool(os.getenv("YANDEX_MUSIC_TOKEN", "").strip()),
+        "yandex_proxy": get_yandex_proxy() is not None,
         "yt_cookies": resolve_yt_cookies_file() is not None,
         "spotify_api": bool(
             os.getenv("SPOTIFY_CLIENT_ID", "").strip() and os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()

@@ -453,49 +453,60 @@ def _parse_yandex_track_obj(track: dict[str, Any], canonical_url: str, track_id:
     )
 
 
+def get_yandex_proxy() -> str | None:
+    val = os.getenv("YANDEX_PROXY", "").strip()
+    if not val:
+        return None
+    parsed = urlparse(val)
+    if parsed.scheme not in ("http", "https", "socks5", "socks5h") or not parsed.netloc:
+        return None
+    return val
+
+
 async def _fetch_yandex_via_odesli(
     client: httpx.AsyncClient, canonical_url: str, track_id: str
 ) -> TrackMetadata | None:
     """Resolve Yandex Music track metadata via Song.link (Odesli), bypassing regional/captcha blocks on cloud IPs."""
-    try:
-        resp = await client.get(
-            "https://api.song.link/v1-alpha.1/links",
-            params={"url": canonical_url},
-            headers={"User-Agent": BROWSER_UA},
-            timeout=10.0,
-        )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        entities = data.get("entitiesByUniqueId") or {}
-        if not entities:
-            return None
-
-        preferred_keys = [data.get("entityUniqueId") or ""]
-        for prefix in ("YANDEX_SONG::", "SPOTIFY_SONG::", "APPLE_MUSIC_SONG::", "DEEZER_SONG::", "YOUTUBE_VIDEO::"):
-            preferred_keys.extend(k for k in entities if k.startswith(prefix))
-
-        for key in preferred_keys:
-            ent = entities.get(key)
-            if not ent:
+    for candidate_url in (canonical_url, canonical_url.replace("music.yandex.ru", "music.yandex.com")):
+        try:
+            resp = await client.get(
+                "https://api.song.link/v1-alpha.1/links",
+                params={"url": candidate_url, "userCountry": "RU"},
+                headers={"User-Agent": BROWSER_UA},
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
                 continue
-            title = (ent.get("title") or "").strip()
-            artist = (ent.get("artistName") or "").strip()
-            thumb = (ent.get("thumbnailUrl") or "").strip()
-            if title:
-                return TrackMetadata(
-                    service="yandex",
-                    service_label=SERVICE_LABELS["yandex"],
-                    title=title,
-                    artist=artist,
-                    album="",
-                    duration=None,
-                    cover_url=thumb,
-                    source_url=canonical_url,
-                    track_id=track_id,
-                )
-    except Exception:
-        return None
+            data = resp.json()
+            entities = data.get("entitiesByUniqueId") or {}
+            if not entities:
+                continue
+
+            preferred_keys = [data.get("entityUniqueId") or ""]
+            for prefix in ("YANDEX_SONG::", "SPOTIFY_SONG::", "APPLE_MUSIC_SONG::", "DEEZER_SONG::", "YOUTUBE_VIDEO::"):
+                preferred_keys.extend(k for k in entities if k.startswith(prefix))
+
+            for key in preferred_keys:
+                ent = entities.get(key)
+                if not ent:
+                    continue
+                title = (ent.get("title") or "").strip()
+                artist = (ent.get("artistName") or "").strip()
+                thumb = (ent.get("thumbnailUrl") or "").strip()
+                if title:
+                    return TrackMetadata(
+                        service="yandex",
+                        service_label=SERVICE_LABELS["yandex"],
+                        title=title,
+                        artist=artist,
+                        album="",
+                        duration=None,
+                        cover_url=thumb,
+                        source_url=canonical_url,
+                        track_id=track_id,
+                    )
+        except Exception:
+            continue
     return None
 
 
@@ -571,7 +582,8 @@ async def fetch_yandex_metadata(url: str) -> TrackMetadata:
     if token:
         api_headers["Authorization"] = f"OAuth {token}"
 
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+    ya_proxy = get_yandex_proxy()
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, proxy=ya_proxy) as ya_client:
         # 1. Yandex Music mobile API (GET and POST /tracks) with official mobile client header.
         for method, req_url, kwargs in (
             ("GET", f"https://api.music.yandex.net/tracks/{track_param}", {}),
@@ -579,7 +591,7 @@ async def fetch_yandex_metadata(url: str) -> TrackMetadata:
             ("POST", "https://api.music.yandex.net/tracks", {"data": {"track-ids": track_param}}),
         ):
             try:
-                api_resp = await client.request(method, req_url, headers=api_headers, **kwargs)
+                api_resp = await ya_client.request(method, req_url, headers=api_headers, **kwargs)
                 if api_resp.status_code == 200:
                     result = api_resp.json().get("result") or []
                     if result:
@@ -589,10 +601,11 @@ async def fetch_yandex_metadata(url: str) -> TrackMetadata:
             except Exception:
                 continue
 
-        # 2. Song.link / Odesli API — works reliably from US/EU cloud servers even when Yandex geo-blocks or captchas.
-        odesli_meta = await _fetch_yandex_via_odesli(client, canonical_url, track_id)
-        if odesli_meta:
-            return odesli_meta
+        # 2. Song.link / Odesli API (direct, without RU proxy).
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as direct_client:
+            odesli_meta = await _fetch_yandex_via_odesli(direct_client, canonical_url, track_id)
+            if odesli_meta:
+                return odesli_meta
 
         # 3. Yandex Music public web handler (uses trackId:albumId when album is known).
         web_headers = {
@@ -602,7 +615,7 @@ async def fetch_yandex_metadata(url: str) -> TrackMetadata:
             "X-Retpath-Y": canonical_url,
         }
         try:
-            handler_resp = await client.get(
+            handler_resp = await ya_client.get(
                 "https://music.yandex.ru/handlers/track.jsx",
                 params={"track": track_param},
                 headers=web_headers,
@@ -618,7 +631,7 @@ async def fetch_yandex_metadata(url: str) -> TrackMetadata:
         # 4. OpenGraph tags on canonical track page (.ru and .com).
         for page_url in (canonical_url, canonical_url.replace("music.yandex.ru", "music.yandex.com")):
             try:
-                page_resp = await client.get(page_url, headers=web_headers)
+                page_resp = await ya_client.get(page_url, headers=web_headers)
                 if page_resp.status_code == 200:
                     meta = _parse_yandex_og_tags(page_resp.text, canonical_url, track_id)
                     if meta:
@@ -627,8 +640,8 @@ async def fetch_yandex_metadata(url: str) -> TrackMetadata:
                 continue
 
     raise ValueError(
-        "Не удалось получить данные трека с Яндекс Музыки (возможно, сработала капча или трек недоступен вне РФ). "
-        "Добавьте YANDEX_MUSIC_TOKEN в Render → Environment или вставьте ссылку Spotify / YouTube Music."
+        "Яндекс Музыка заблокировала запрос с зарубежного сервера (гео-ограничение вне РФ/СНГ). "
+        "Вставьте ссылку Spotify / YouTube Music / SoundCloud — или просто введите «Исполнитель – Название» прямо в поле поиска."
     )
 
 
@@ -1056,7 +1069,7 @@ async def fetch_yandex_collection(url: str, collection_type: str) -> CollectionM
         else:
             raise ValueError("Не удалось определить адрес плейлиста Яндекс Музыки.")
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, proxy=get_yandex_proxy()) as client:
         for req_url, headers, params in endpoints:
             try:
                 resp = await client.get(req_url, headers=headers, params=params)
@@ -1072,8 +1085,8 @@ async def fetch_yandex_collection(url: str, collection_type: str) -> CollectionM
                 continue
 
     raise ValueError(
-        "Не удалось загрузить альбом или плейлист Яндекс Музыки (убедитесь, что он открытый; "
-        "при региональном ограничении поможет YANDEX_MUSIC_TOKEN в Render → Environment)."
+        "Яндекс Музыка заблокировала загрузку альбома/плейлиста с зарубежного сервера. "
+        "Попробуйте ссылку Spotify / YouTube Music / SoundCloud."
     )
 
 
@@ -1254,7 +1267,71 @@ def _extract_ytdlp_collection_sync(url: str, service: str, collection_type: str)
     )
 
 
+async def search_track_by_text(query: str) -> TrackMetadata:
+    """Search clean track metadata & 600px cover by plain text ('Artist - Title') via Deezer/iTunes."""
+    q = query.strip()[:200]
+    if len(q) < 2:
+        raise ValueError("Введите ссылку или название трека (например, «Исполнитель – Название»).")
+
+    async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": BROWSER_UA}) as client:
+        # 1. Deezer public search (large international + RU catalog, high-res covers, zero auth).
+        try:
+            resp = await client.get("https://api.deezer.com/search", params={"q": q, "limit": 1})
+            if resp.status_code == 200:
+                items = resp.json().get("data") or []
+                if items:
+                    item = items[0]
+                    tid = str(item.get("id") or "")
+                    album = item.get("album") or {}
+                    cover = album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or ""
+                    return TrackMetadata(
+                        service="deezer",
+                        service_label="Поиск · Deezer",
+                        title=(item.get("title") or "").strip() or q,
+                        artist=((item.get("artist") or {}).get("name") or "").strip(),
+                        album=(album.get("title") or "").strip(),
+                        duration=item.get("duration"),
+                        cover_url=cover,
+                        source_url=f"https://www.deezer.com/track/{tid}" if tid else f"https://www.deezer.com/search/{q}",
+                        track_id=tid,
+                    )
+        except Exception:
+            pass
+
+        # 2. iTunes public search fallback.
+        try:
+            resp = await client.get(
+                "https://itunes.apple.com/search",
+                params={"term": q, "entity": "song", "limit": 1, "country": "ru"},
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("results") or []
+                if items:
+                    item = items[0]
+                    dur_ms = item.get("trackTimeMillis")
+                    artwork = (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+                    return TrackMetadata(
+                        service="apple_music",
+                        service_label="Поиск · Apple Music",
+                        title=(item.get("trackName") or "").strip() or q,
+                        artist=(item.get("artistName") or "").strip(),
+                        album=(item.get("collectionName") or "").strip(),
+                        duration=round(dur_ms / 1000) if dur_ms else None,
+                        cover_url=artwork,
+                        source_url=item.get("trackViewUrl") or "https://music.apple.com/",
+                        track_id=str(item.get("trackId") or ""),
+                    )
+        except Exception:
+            pass
+
+    raise ValueError(f"По запросу «{q}» трек не найден. Попробуйте уточнить исполнителя и название.")
+
+
 async def inspect_audio_url(raw_url: str) -> TrackMetadata | CollectionMetadata:
+    stripped = raw_url.strip()
+    if stripped and not stripped.startswith(("http://", "https://", "-")) and "://" not in stripped:
+        return await search_track_by_text(stripped)
+
     url = validate_url(raw_url)
     service = detect_service(url)
 

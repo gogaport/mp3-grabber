@@ -198,7 +198,7 @@
     els.modeVideoBtn.setAttribute("aria-selected", String(!isAudio));
 
     els.urlInput.placeholder = isAudio
-      ? "Ссылка на трек, альбом или плейлист (Spotify, Яндекс Музыка, YouTube Music, SoundCloud)..."
+      ? "Ссылка на трек/плейлист или «Исполнитель – Название»..."
       : "Вставьте ссылку на видео YouTube (youtube.com или youtu.be)...";
 
     els.supportedServices.innerHTML = isAudio
@@ -704,7 +704,11 @@
     e.preventDefault();
     const url = els.urlInput.value.trim();
     if (!url) {
-      showError("Вставьте ссылку на трек или видео.");
+      showError(
+        state.mode === "video"
+          ? "Вставьте ссылку на видео с YouTube."
+          : "Вставьте ссылку или введите название трека."
+      );
       return;
     }
 

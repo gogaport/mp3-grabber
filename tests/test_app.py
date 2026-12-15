@@ -483,6 +483,46 @@ def test_collection_detection_and_parsers():
     assert ya_album.tracks[0].cover_url == "https://avatars.yandex.net/get-music-content/1/2/600x600"
 
 
+def test_yandex_proxy_and_text_search_routing(monkeypatch: pytest.MonkeyPatch):
+    from app.services import TrackMetadata, get_yandex_proxy
+
+    monkeypatch.delenv("YANDEX_PROXY", raising=False)
+    assert get_yandex_proxy() is None
+
+    monkeypatch.setenv("YANDEX_PROXY", "socks5://user:pass@ru-proxy.example:1080")
+    assert get_yandex_proxy() == "socks5://user:pass@ru-proxy.example:1080"
+    assert client.get("/api/health").json()["yandex_proxy"] is True
+
+    monkeypatch.setenv("YANDEX_PROXY", "not-a-proxy")
+    assert get_yandex_proxy() is None
+
+    async def fake_search(query: str) -> TrackMetadata:
+        return TrackMetadata(
+            service="deezer",
+            service_label="Поиск · Deezer",
+            title="Группа крови",
+            artist="Кино",
+            album="Группа крови",
+            duration=286,
+            cover_url="https://cdn-images.dzcdn.net/images/cover/abc/500x500.jpg",
+            source_url="https://www.deezer.com/track/12345",
+            track_id="12345",
+        )
+
+    monkeypatch.setattr("app.services.search_track_by_text", fake_search)
+
+    ok_resp = client.post("/api/inspect", json={"url": "Кино - Группа крови", "mode": "audio"})
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["artist"] == "Кино"
+    assert body["title"] == "Группа крови"
+    assert body["service"] == "deezer"
+
+    # URLs with schemes still go through validate_url (private/local blocked)
+    bad_resp = client.post("/api/inspect", json={"url": "http://127.0.0.1/track", "mode": "audio"})
+    assert bad_resp.status_code == 400
+
+
 
 
 

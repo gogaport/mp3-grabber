@@ -18,6 +18,7 @@ import yt_dlp
 from app.services import (
     BROWSER_UA,
     detect_service,
+    get_yandex_proxy,
     is_safe_cover_url,
     resolve_yt_cookies_file,
     validate_url,
@@ -154,7 +155,9 @@ async def _try_yandex_direct_mp3(track_id: str, out_path: Path) -> bool:
         "Authorization": f"OAuth {token}",
     }
     try:
-        async with httpx.AsyncClient(timeout=20.0, headers=headers, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=20.0, headers=headers, follow_redirects=True, proxy=get_yandex_proxy()
+        ) as client:
             info_resp = await client.get(f"https://api.music.yandex.net/tracks/{track_id}/download-info")
             if info_resp.status_code != 200:
                 return False
