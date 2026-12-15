@@ -39,7 +39,17 @@ PENALTY_KEYWORDS = (
     "reverb",
     "remix",
     "reaction",
+    "реакция",
     "tutorial",
+    "podcast",
+    "подкаст",
+    "interview",
+    "интервью",
+    "разбор",
+    "обзор",
+    "documentary",
+    "explained",
+    "review",
 )
 VALID_BITRATES = {128, 192, 256, 320}
 VALID_VIDEO_QUALITIES = {360, 480, 720, 1080, 1440, 2160}
@@ -128,26 +138,66 @@ async def _try_yandex_direct_mp3(track_id: str, out_path: Path) -> bool:
         return False
 
 
+async def _lookup_odesli_links(source_url: str) -> dict[str, str]:
+    """Resolve exact official YouTube Music / YouTube / SoundCloud URLs via Song.link (Odesli) ISRC matching."""
+    if not source_url:
+        return {}
+    try:
+        async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": BROWSER_UA}) as client:
+            resp = await client.get(
+                "https://api.song.link/v1-alpha.1/links",
+                params={"url": source_url},
+            )
+            if resp.status_code != 200:
+                return {}
+            links = resp.json().get("linksByPlatform") or {}
+            out: dict[str, str] = {}
+            for key in ("youtubeMusic", "youtube", "soundcloud"):
+                u = (links.get(key) or {}).get("url")
+                if isinstance(u, str) and u.startswith("http"):
+                    out[key] = u
+            return out
+    except Exception:
+        return {}
+
+
+def _extract_tokens(text: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9а-яё]+", text.lower()) if len(t) >= 2]
+
+
 def _score_candidate(entry: dict[str, Any], artist: str, title: str, target_duration: int | None) -> float:
     score = 0.0
     cand_title = (entry.get("title") or "").lower()
     cand_channel = (entry.get("channel") or entry.get("uploader") or "").lower()
+    cand_combined = f"{cand_title} {cand_channel}"
     wanted_text = f"{artist} {title}".lower()
+
+    artist_tokens = _extract_tokens(artist)
+    title_tokens = _extract_tokens(title)
+
+    # Require artist overlap when artist is specified; prevents unrelated podcasts/clips with the same title word.
+    if artist_tokens:
+        artist_hits = sum(1 for tok in artist_tokens if tok in cand_combined)
+        if artist_hits == 0:
+            return -120.0
+        score += 30.0 * (artist_hits / len(artist_tokens))
+
+    # Require at least half of meaningful title tokens to appear in the candidate title.
+    if title_tokens:
+        title_hits = sum(1 for tok in title_tokens if tok in cand_title)
+        ratio = title_hits / len(title_tokens)
+        if ratio < 0.5:
+            return -120.0
+        score += 35.0 * ratio
 
     # Official auto-generated YouTube Music art tracks are almost always the cleanest studio audio.
     if cand_channel.endswith(" - topic"):
         score += 35.0
 
-    # Token overlap with requested title & artist.
-    tokens = [t for t in re.findall(r"[\wа-яё]+", wanted_text) if len(t) >= 2]
-    if tokens:
-        matched = sum(1 for tok in tokens if tok in cand_title or tok in cand_channel)
-        score += 30.0 * (matched / len(tokens))
-
-    # Penalize unwanted variants (live, slowed, remix, etc.) unless the user's track title asks for them.
+    # Penalize unwanted variants (podcasts, interviews, live, slowed, remix) unless requested in track title.
     for kw in PENALTY_KEYWORDS:
-        if kw in cand_title and kw not in wanted_text:
-            score -= 25.0
+        if kw in cand_combined and kw not in wanted_text:
+            score -= 35.0
 
     # Duration match is a strong signal for picking the exact studio version.
     cand_duration = entry.get("duration")
@@ -159,8 +209,10 @@ def _score_candidate(entry: dict[str, Any], artist: str, title: str, target_dura
             score += 25.0
         elif diff <= 25:
             score += 8.0
+        elif diff <= 45:
+            score -= 20.0
         else:
-            score -= min(60.0, diff * 0.5)
+            score -= min(100.0, 40.0 + diff * 0.5)
 
     return score
 
@@ -171,22 +223,27 @@ def _find_best_audio_url_sync(
     target_duration: int | None,
     queries: list[str],
     default_url_prefix: str = "",
+    min_score: float = 15.0,
 ) -> str:
     opts = {
         **_yt_dlp_common_opts(),
         "skip_download": True,
         "extract_flat": "in_playlist",
     }
+    seen: set[str] = set()
     candidates: list[dict[str, Any]] = []
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         for sq in queries:
             try:
                 res = ydl.extract_info(sq, download=False)
-                entries = [e for e in (res or {}).get("entries") or [] if e and (e.get("url") or e.get("id"))]
-                if entries:
-                    candidates = entries
-                    break
+                for e in (res or {}).get("entries") or []:
+                    if not e or not (e.get("url") or e.get("id")):
+                        continue
+                    key = str(e.get("id") or e.get("url"))
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(e)
             except Exception:
                 continue
 
@@ -194,6 +251,12 @@ def _find_best_audio_url_sync(
         raise ValueError(f"Не удалось найти аудио для «{artist} - {title}».")
 
     best = max(candidates, key=lambda e: _score_candidate(e, artist, title, target_duration))
+    best_score = _score_candidate(best, artist, title, target_duration)
+    if best_score < min_score:
+        raise ValueError(
+            f"Точное совпадение для «{artist} – {title}» не найдено (чтобы не скачать чужое видео, загрузка остановлена)."
+        )
+
     url = best.get("url") or best.get("webpage_url") or ""
     if url.startswith("http"):
         return url
@@ -202,28 +265,44 @@ def _find_best_audio_url_sync(
     raise ValueError("Не удалось определить ссылку на аудио-источник.")
 
 
+def _primary_artist(artist: str) -> str:
+    return re.split(r"[,&;/]|(?:\s+(?:feat\.?|ft\.?|x)\s+)", artist, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+
+
 def _find_best_youtube_audio_url_sync(artist: str, title: str, target_duration: int | None) -> str:
-    query = f"{artist} - {title}".strip(" -")
-    if not query:
+    primary = _primary_artist(artist)
+    queries: list[str] = []
+    if primary:
+        queries.append(f"ytsearch5:{primary} - {title}")
+    full_q = f"{artist} {title}".strip()
+    if full_q and (not primary or primary.lower() != artist.strip().lower()):
+        queries.append(f"ytsearch5:{full_q}")
+    if not queries:
         raise ValueError("Не указаны исполнитель и название трека для поиска аудио.")
     return _find_best_audio_url_sync(
         artist,
         title,
         target_duration,
-        queries=[f"ytsearch5:{query} audio", f"ytsearch5:{query}"],
+        queries=queries,
         default_url_prefix="https://www.youtube.com/watch?v=",
     )
 
 
 def _find_best_soundcloud_audio_url_sync(artist: str, title: str, target_duration: int | None) -> str:
-    query = f"{artist} {title}".strip()
-    if not query:
+    primary = _primary_artist(artist)
+    queries: list[str] = []
+    if primary:
+        queries.append(f"scsearch5:{primary} {title}")
+    full_q = f"{artist} {title}".strip()
+    if full_q and (not primary or primary.lower() != artist.strip().lower()):
+        queries.append(f"scsearch5:{full_q}")
+    if not queries:
         raise ValueError("Не указаны исполнитель и название трека для поиска аудио.")
     return _find_best_audio_url_sync(
         artist,
         title,
         target_duration,
-        queries=[f"scsearch5:{query}"],
+        queries=queries,
     )
 
 
@@ -417,23 +496,42 @@ async def download_tagged_mp3(
         if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
             audio_origin = "yandex_direct"
         elif resolved_service in ("spotify", "yandex", "apple_music", "deezer"):
-            try:
-                yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-                mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
-                audio_origin = "youtube_match"
-            except Exception as yt_err:
-                # Fallback to SoundCloud when YouTube requires cookies on cloud server IPs.
+            downloaded = False
+            odesli_links = await _lookup_odesli_links(clean_url)
+            for platform_key, origin_label in (
+                ("youtubeMusic", "odesli_youtube_music"),
+                ("youtube", "odesli_youtube"),
+                ("soundcloud", "odesli_soundcloud"),
+            ):
+                matched_url = odesli_links.get(platform_key)
+                if not matched_url:
+                    continue
                 try:
-                    sc_url = await asyncio.to_thread(_find_best_soundcloud_audio_url_sync, artist, title, duration)
-                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
-                    audio_origin = "soundcloud_match"
+                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
+                    audio_origin = origin_label
+                    downloaded = True
+                    break
                 except Exception:
-                    if _is_youtube_auth_error(yt_err):
-                        raise RuntimeError(
-                            "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
-                            "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-                        ) from yt_err
-                    raise yt_err
+                    continue
+
+            if not downloaded:
+                try:
+                    yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
+                    mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+                    audio_origin = "youtube_match"
+                except Exception as yt_err:
+                    # Fallback to SoundCloud when YouTube misses or requires cookies on cloud server IPs.
+                    try:
+                        sc_url = await asyncio.to_thread(_find_best_soundcloud_audio_url_sync, artist, title, duration)
+                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
+                        audio_origin = "soundcloud_match"
+                    except Exception:
+                        if _is_youtube_auth_error(yt_err):
+                            raise RuntimeError(
+                                "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
+                                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                            ) from yt_err
+                        raise yt_err
         else:
             cached_mp3 = await _try_download_from_cached_stream(clean_url, tmp_dir, bitrate)
             if cached_mp3 is not None:

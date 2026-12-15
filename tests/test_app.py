@@ -288,5 +288,16 @@ def test_youtube_id_and_stream_cache():
     assert hit == ("https://cdn.example/audio", {"User-Agent": "ua"})
 
 
+def test_rejects_unrelated_podcast_and_prefers_real_track():
+    podcast = {"title": "What is Adrenochrome? Joe Rogan Clip", "channel": "Random Podcast", "duration": 185}
+    real_track = {"title": "ADRENACHROME", "channel": "CODE80 - Topic", "duration": 136}
+
+    podcast_score = _score_candidate(podcast, "CODE80, ALLME", "ADRENACHROME", 136)
+    track_score = _score_candidate(real_track, "CODE80, ALLME", "ADRENACHROME", 136)
+    assert podcast_score < 0
+    assert track_score > 50
+
+
+
 
 
