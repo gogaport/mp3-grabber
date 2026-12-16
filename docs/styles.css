@@ -1091,6 +1091,12 @@ body {
     flex-direction: column;
   }
 
+  .url-input-wrap input,
+  .field input,
+  .field select {
+    font-size: 16px;
+  }
+
   .field-grid {
     grid-template-columns: 1fr;
   }

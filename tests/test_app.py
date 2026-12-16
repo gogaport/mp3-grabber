@@ -588,6 +588,91 @@ def test_text_search_falls_back_to_soundcloud_for_unreleased_demos(monkeypatch: 
     assert "soundcloud.com" in result.source_url
 
 
+def test_soundcloud_drm_fallback_inspect_and_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    def fail_drm(url: str, service: str):
+        raise RuntimeError("ERROR: [soundcloud] 951001351: This video is DRM protected")
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            if "soundcloud.com/oembed" in url:
+                return FakeResp(
+                    200,
+                    {
+                        "title": "Test Song by Test Artist",
+                        "author_name": "Test Artist",
+                        "thumbnail_url": "https://i1.sndcdn.com/artworks-123-large.jpg",
+                    },
+                )
+            return FakeResp(404, {})
+
+    monkeypatch.setattr("app.services._extract_ytdlp_audio_sync", fail_drm)
+    monkeypatch.setattr("app.services.httpx.AsyncClient", FakeAsyncClient)
+
+    resp = client.post(
+        "/api/inspect",
+        json={"url": "https://m.soundcloud.com/test-artist/test-song?si=abc", "mode": "audio"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["service"] == "soundcloud_drm"
+    assert body["artist"] == "Test Artist"
+    assert body["title"] == "Test Song"
+    assert body["cover_url"] == "https://i1.sndcdn.com/artworks-123-t500x500.jpg"
+    assert body["source_url"] == "https://soundcloud.com/test-artist/test-song"
+
+    # Verify download routes soundcloud_drm to YouTube instead of retrying DRM SoundCloud
+    async def empty_odesli(_url: str) -> dict[str, str]:
+        return {}
+
+    def fake_yt_search(artist: str, title: str, dur):
+        assert artist == "Test Artist" and title == "Test Song"
+        return "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    def fake_dl(source_url: str, out_dir: Path, bitrate: int) -> Path:
+        assert "youtube.com" in source_url
+        mp3_path = out_dir / "track.mp3"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1", "-q:a", "2", str(mp3_path)],
+            check=True,
+            capture_output=True,
+        )
+        return mp3_path
+
+    monkeypatch.setattr("app.media._lookup_odesli_links", empty_odesli)
+    monkeypatch.setattr("app.media._find_best_youtube_audio_url_sync", fake_yt_search)
+    monkeypatch.setattr("app.media._download_mp3_via_ytdlp_sync", fake_dl)
+
+    dl = client.post(
+        "/api/download/mp3",
+        data={
+            "url": body["source_url"],
+            "service": body["service"],
+            "title": body["title"],
+            "artist": body["artist"],
+            "bitrate": "320",
+        },
+    )
+    assert dl.status_code == 200
+    assert dl.headers["x-audio-source"] == "youtube_match"
+
+
 
 
 

@@ -829,6 +829,118 @@ def _extract_ytdlp_audio_sync(url: str, service: str) -> TrackMetadata:
     )
 
 
+def _canonical_soundcloud_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == "m.soundcloud.com":
+        host = "soundcloud.com"
+    path = parsed.path.rstrip("/")
+    return f"https://{host}{path}" if host and path else url.split("?")[0]
+
+
+async def _fetch_soundcloud_fallback_metadata(url: str) -> TrackMetadata | None:
+    """Resolve SoundCloud Go+ (DRM-protected) track metadata via oEmbed, Odesli, or OG tags."""
+    canonical = _canonical_soundcloud_url(url)
+    async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": BROWSER_UA}, follow_redirects=True) as client:
+        # 1. SoundCloud public oEmbed (works on Go+ DRM tracks with zero auth).
+        try:
+            resp = await client.get("https://soundcloud.com/oembed", params={"format": "json", "url": canonical})
+            if resp.status_code == 200:
+                data = resp.json()
+                raw_title = (data.get("title") or "").strip()
+                author = clean_artist_name(data.get("author_name") or "")
+                if raw_title:
+                    # SoundCloud oEmbed formats title as "<Track> by <Author>"
+                    if author and raw_title.lower().endswith(f" by {author.lower()}"):
+                        raw_title = raw_title[: -(len(author) + 4)].strip()
+                    artist, title = split_artist_title(raw_title, fallback_artist=author)
+                    thumb = (data.get("thumbnail_url") or "").strip()
+                    if thumb:
+                        thumb = re.sub(r"-(large|t300x300)\.", "-t500x500.", thumb)
+                    return TrackMetadata(
+                        service="soundcloud_drm",
+                        service_label=SERVICE_LABELS["soundcloud"],
+                        title=title or raw_title,
+                        artist=artist,
+                        album="",
+                        duration=None,
+                        cover_url=thumb,
+                        source_url=canonical,
+                    )
+        except Exception:
+            pass
+
+        # 2. Song.link / Odesli lookup.
+        try:
+            resp = await client.get("https://api.song.link/v1-alpha.1/links", params={"url": canonical})
+            if resp.status_code == 200:
+                data = resp.json()
+                entities = data.get("entitiesByUniqueId") or {}
+                keys = [data.get("entityUniqueId") or ""]
+                for prefix in ("SOUNDCLOUD_SONG::", "SPOTIFY_SONG::", "APPLE_MUSIC_SONG::", "YOUTUBE_VIDEO::"):
+                    keys.extend(k for k in entities if k.startswith(prefix))
+                for key in keys:
+                    ent = entities.get(key)
+                    if ent and ent.get("title"):
+                        return TrackMetadata(
+                            service="soundcloud_drm",
+                            service_label=SERVICE_LABELS["soundcloud"],
+                            title=(ent.get("title") or "").strip(),
+                            artist=(ent.get("artistName") or "").strip(),
+                            album="",
+                            duration=None,
+                            cover_url=(ent.get("thumbnailUrl") or "").strip(),
+                            source_url=canonical,
+                        )
+        except Exception:
+            pass
+
+        # 3. HTML OpenGraph meta tags fallback.
+        try:
+            page = await client.get(canonical)
+            if page.status_code == 200:
+                og_title = _extract_meta_tag(page.text, "og:title")
+                og_image = _extract_meta_tag(page.text, "og:image")
+                if og_title:
+                    cleaned = re.sub(r"^Stream\s+", "", og_title, flags=re.IGNORECASE)
+                    cleaned = re.sub(r"\s*\|\s*Listen online.*$", "", cleaned, flags=re.IGNORECASE).strip()
+                    m_by = re.match(r"^(.+?)\s+by\s+(.+)$", cleaned, flags=re.IGNORECASE)
+                    if m_by:
+                        artist, title = split_artist_title(m_by.group(1).strip(), fallback_artist=m_by.group(2).strip())
+                    else:
+                        artist, title = split_artist_title(cleaned)
+                    if title:
+                        return TrackMetadata(
+                            service="soundcloud_drm",
+                            service_label=SERVICE_LABELS["soundcloud"],
+                            title=title,
+                            artist=artist,
+                            album="",
+                            duration=None,
+                            cover_url=og_image,
+                            source_url=canonical,
+                        )
+        except Exception:
+            pass
+
+    return None
+
+
+async def fetch_soundcloud_metadata(url: str) -> TrackMetadata:
+    try:
+        return await asyncio.to_thread(_extract_ytdlp_audio_sync, url, "soundcloud")
+    except Exception as exc:
+        fallback = await _fetch_soundcloud_fallback_metadata(url)
+        if fallback is not None:
+            return fallback
+        if "drm" in str(exc).lower():
+            raise ValueError(
+                "Этот трек защищён DRM (SoundCloud Go+), и не удалось получить его данные. "
+                "Введите «Исполнитель – Название» прямо в поле поиска."
+            ) from exc
+        raise
+
+
 def is_collection_url(url: str, service: str) -> str | None:
     """Detect whether a URL points to a public album or playlist rather than a single track."""
     parsed = urlparse(url)
@@ -1472,6 +1584,8 @@ async def inspect_audio_url(raw_url: str) -> TrackMetadata | CollectionMetadata:
         return await fetch_apple_music_metadata(url)
     if service == "deezer":
         return await fetch_deezer_metadata(url)
+    if service == "soundcloud":
+        return await fetch_soundcloud_metadata(url)
     if service in ("youtube_music", "youtube"):
         fast_meta = await fetch_youtube_oembed_metadata(url, service)
         if fast_meta:

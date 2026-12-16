@@ -576,53 +576,57 @@ async def download_tagged_mp3(
             mp3_path = tmp_dir / "track.mp3"
             audio_origin = resolved_service
 
-            if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
-                audio_origin = "yandex_direct"
-            elif resolved_service in ("spotify", "yandex", "apple_music", "deezer"):
-                downloaded = False
+            async def _download_via_odesli_or_search(skip_soundcloud: bool = False) -> tuple[Path, str]:
                 odesli_links = await _lookup_odesli_links(clean_url)
-                for platform_key, origin_label in (
+                platforms = [
                     ("youtubeMusic", "odesli_youtube_music"),
                     ("youtube", "odesli_youtube"),
-                    ("soundcloud", "odesli_soundcloud"),
-                ):
+                ]
+                if not skip_soundcloud:
+                    platforms.append(("soundcloud", "odesli_soundcloud"))
+                for platform_key, origin_label in platforms:
                     matched_url = odesli_links.get(platform_key)
                     if not matched_url:
                         continue
                     try:
-                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
-                        audio_origin = origin_label
-                        downloaded = True
-                        break
+                        out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
+                        return out, origin_label
                     except ValueError:
                         raise
                     except Exception:
                         continue
 
-                if not downloaded:
-                    try:
-                        yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
-                        audio_origin = "youtube_match"
-                    except ValueError:
-                        raise
-                    except Exception as yt_err:
-                        # Fallback to SoundCloud when YouTube misses or requires cookies on cloud server IPs.
+                try:
+                    yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
+                    out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+                    return out, "youtube_match"
+                except ValueError:
+                    raise
+                except Exception as yt_err:
+                    if not skip_soundcloud:
                         try:
                             sc_url = await asyncio.to_thread(
                                 _find_best_soundcloud_audio_url_sync, artist, title, duration
                             )
-                            mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
-                            audio_origin = "soundcloud_match"
+                            out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
+                            return out, "soundcloud_match"
                         except ValueError:
                             raise
                         except Exception:
-                            if _is_youtube_auth_error(yt_err):
-                                raise RuntimeError(
-                                    "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
-                                    "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-                                ) from yt_err
-                            raise yt_err
+                            pass
+                    if _is_youtube_auth_error(yt_err):
+                        raise RuntimeError(
+                            "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
+                            "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                        ) from yt_err
+                    raise yt_err
+
+            if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
+                audio_origin = "yandex_direct"
+            elif resolved_service in ("spotify", "yandex", "apple_music", "deezer", "soundcloud_drm"):
+                mp3_path, audio_origin = await _download_via_odesli_or_search(
+                    skip_soundcloud=(resolved_service == "soundcloud_drm")
+                )
             else:
                 cached_mp3 = await _try_download_from_cached_stream(clean_url, tmp_dir, bitrate)
                 if cached_mp3 is not None:
@@ -634,12 +638,15 @@ async def download_tagged_mp3(
                     except ValueError:
                         raise
                     except Exception as exc:
-                        if _is_youtube_auth_error(exc):
+                        if resolved_service == "soundcloud" and "drm" in str(exc).lower() and (artist or title):
+                            mp3_path, audio_origin = await _download_via_odesli_or_search(skip_soundcloud=True)
+                        elif _is_youtube_auth_error(exc):
                             raise RuntimeError(
                                 "YouTube запросил авторизацию с IP сервера. "
                                 "Добавьте файл cookies.txt в Render → Environment → Secret Files."
                             ) from exc
-                        raise
+                        else:
+                            raise
 
             cover_bytes = custom_cover_bytes
             if not cover_bytes and not cover_url and resolved_service == "spotify" and track_id:
