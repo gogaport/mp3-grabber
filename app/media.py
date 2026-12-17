@@ -106,6 +106,11 @@ def _make_limit_filter(max_duration_sec: int, max_size_mb: int, kind: str):
 _STREAM_CACHE_TTL_SEC = 900.0
 _STREAM_CACHE_MAX = 32
 _AUDIO_STREAM_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
+_PREFETCH_DIR = Path(tempfile.gettempdir()) / "mp3grab_prefetch"
+_PREFETCH_FILE_TTL_SEC = 300.0
+_PREFETCH_FILE_MAX = 4
+# source_url -> (expires_at, mp3_path, bitrate_or_0_if_native_mp3, origin)
+_PREFETCHED_FILES: dict[str, tuple[float, Path, int, str]] = {}
 _ACTIVE_PREFETCH: tuple[str, asyncio.Task[None]] | None = None
 
 
@@ -189,12 +194,12 @@ async def _try_yandex_direct_mp3(track_id: str, out_path: Path) -> bool:
         return False
 
 
-async def _lookup_odesli_links(source_url: str) -> dict[str, str]:
+async def _lookup_odesli_links(source_url: str, timeout: float = 2.5) -> dict[str, str]:
     """Resolve exact official YouTube Music / YouTube / SoundCloud URLs via Song.link (Odesli) ISRC matching."""
     if not source_url:
         return {}
     try:
-        async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": BROWSER_UA}) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers={"User-Agent": BROWSER_UA}) as client:
             resp = await client.get(
                 "https://api.song.link/v1-alpha.1/links",
                 params={"url": source_url},
@@ -297,6 +302,8 @@ def _find_best_audio_url_sync(
                         candidates.append(e)
             except Exception:
                 continue
+            if candidates and max(_score_candidate(e, artist, title, target_duration) for e in candidates) >= 60.0:
+                break
 
     if not candidates:
         raise ValueError(f"Не удалось найти аудио для «{artist} - {title}».")
@@ -364,9 +371,15 @@ def _is_youtube_auth_error(exc: Exception) -> bool:
 
 def _resolve_direct_audio_stream_sync(source_url: str) -> tuple[str, dict[str, str]] | None:
     """Resolve a direct HTTPS bestaudio stream URL once using a single fast client."""
+    is_sc = "soundcloud.com" in source_url.lower()
+    fmt = (
+        "bestaudio[ext=mp3][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best"
+        if is_sc
+        else "bestaudio[protocol^=http]/bestaudio/best"
+    )
     opts = {
         **_yt_dlp_common_opts(["tv_samsung"]),
-        "format": "bestaudio[protocol^=http]/bestaudio/best",
+        "format": fmt,
         "skip_download": True,
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -408,6 +421,40 @@ def _store_cached_stream(source_url: str, stream_url: str, headers: dict[str, st
     _AUDIO_STREAM_CACHE[source_url] = (time.monotonic() + _STREAM_CACHE_TTL_SEC, stream_url, headers)
 
 
+def _prune_prefetched_files() -> None:
+    now = time.monotonic()
+    for key in [k for k, v in _PREFETCHED_FILES.items() if now >= v[0] or not v[1].exists()]:
+        _, old_path, _, _ = _PREFETCHED_FILES.pop(key)
+        old_path.unlink(missing_ok=True)
+    while len(_PREFETCHED_FILES) >= _PREFETCH_FILE_MAX:
+        oldest_key = min(_PREFETCHED_FILES, key=lambda k: _PREFETCHED_FILES[k][0])
+        _, old_path, _, _ = _PREFETCHED_FILES.pop(oldest_key)
+        old_path.unlink(missing_ok=True)
+
+
+def _get_prefetched_file(source_url: str, bitrate: int) -> tuple[Path, str] | None:
+    entry = _PREFETCHED_FILES.get(source_url)
+    if not entry:
+        return None
+    expires_at, path, cached_bitrate, origin = entry
+    if time.monotonic() >= expires_at or not path.exists():
+        _PREFETCHED_FILES.pop(source_url, None)
+        path.unlink(missing_ok=True)
+        return None
+    # cached_bitrate == 0 means native MP3 (valid for any requested bitrate without re-encoding).
+    if cached_bitrate in (0, bitrate):
+        return path, origin
+    return None
+
+
+def _store_prefetched_file(source_url: str, mp3_path: Path, bitrate: int, origin: str) -> None:
+    _prune_prefetched_files()
+    old = _PREFETCHED_FILES.pop(source_url, None)
+    if old and old[1] != mp3_path:
+        old[1].unlink(missing_ok=True)
+    _PREFETCHED_FILES[source_url] = (time.monotonic() + _PREFETCH_FILE_TTL_SEC, mp3_path, bitrate, origin)
+
+
 def _is_native_mp3_bytes(path: Path) -> bool:
     try:
         with path.open("rb") as fh:
@@ -417,63 +464,6 @@ def _is_native_mp3_bytes(path: Path) -> bool:
         return head == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
     except Exception:
         return False
-
-
-def schedule_audio_prefetch(
-    source_url: str,
-    service: str = "",
-    artist: str = "",
-    title: str = "",
-    duration: int | None = None,
-) -> None:
-    """Kick off a single background prefetch while the user reviews track tags."""
-    global _ACTIVE_PREFETCH
-    if not source_url or _get_cached_stream(source_url):
-        return
-    if _ACTIVE_PREFETCH is not None:
-        prev_url, prev_task = _ACTIVE_PREFETCH
-        if prev_url == source_url and not prev_task.done():
-            return
-        if not prev_task.done():
-            prev_task.cancel()
-
-    async def _run() -> None:
-        try:
-            target_url = source_url
-            if service in ("spotify", "yandex", "apple_music", "deezer", "soundcloud_drm"):
-                odesli_links = await _lookup_odesli_links(source_url)
-                platforms = ["youtubeMusic", "youtube"]
-                if service != "soundcloud_drm":
-                    platforms.append("soundcloud")
-                matched = next((odesli_links[p] for p in platforms if odesli_links.get(p)), "")
-                if not matched and (artist or title):
-                    matched = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-                if not matched:
-                    return
-                target_url = matched
-
-            res = await asyncio.to_thread(_resolve_direct_audio_stream_sync, target_url)
-            if res:
-                _store_cached_stream(source_url, res[0], res[1])
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-
-    _ACTIVE_PREFETCH = (source_url, asyncio.create_task(_run()))
-
-
-async def _await_or_get_cached_stream(source_url: str) -> tuple[str, dict[str, str]] | None:
-    cached = _get_cached_stream(source_url)
-    if cached:
-        return cached
-    if _ACTIVE_PREFETCH is not None and _ACTIVE_PREFETCH[0] == source_url and not _ACTIVE_PREFETCH[1].done():
-        try:
-            await asyncio.wait_for(asyncio.shield(_ACTIVE_PREFETCH[1]), timeout=45.0)
-        except Exception:
-            pass
-        return _get_cached_stream(source_url)
-    return None
 
 
 def _encode_to_mp3_sync(raw_path: Path, mp3_path: Path, bitrate: int) -> None:
@@ -499,16 +489,19 @@ def _encode_to_mp3_sync(raw_path: Path, mp3_path: Path, bitrate: int) -> None:
     )
 
 
-async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitrate: int) -> Path | None:
-    cached = await _await_or_get_cached_stream(source_url)
-    if not cached:
-        return None
-    stream_url, headers = cached
+async def _download_stream_to_mp3(
+    source_url: str,
+    stream_url: str,
+    headers: dict[str, str],
+    out_dir: Path,
+    bitrate: int,
+) -> tuple[Path, bool] | None:
+    """Download direct HTTPS audio stream and convert to MP3 (skipping ffmpeg if already MP3)."""
     if stream_url == "__REJECTED__":
         raise ValueError(headers.get("reason") or "Трек превышает лимит сервера.")
 
-    raw_path = tmp_dir / "raw_audio"
-    mp3_path = tmp_dir / "track.mp3"
+    raw_path = out_dir / "raw_audio"
+    mp3_path = out_dir / "track.mp3"
     max_bytes = MAX_AUDIO_SIZE_MB * 1024 * 1024
     content_type = ""
     try:
@@ -533,49 +526,214 @@ async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitra
                             )
                         fh.write(chunk)
         if raw_path.stat().st_size < 10_000:
+            raw_path.unlink(missing_ok=True)
             return None
-        # Skip ffmpeg re-encoding when the upstream stream is already native MP3 (e.g. SoundCloud progressive MP3).
         if (
             "audio/mpeg" in content_type or stream_url.lower().split("?")[0].endswith(".mp3")
         ) and _is_native_mp3_bytes(raw_path):
             raw_path.rename(mp3_path)
-            return mp3_path
+            return mp3_path, True
         await asyncio.to_thread(_encode_to_mp3_sync, raw_path, mp3_path, bitrate)
-        return mp3_path
+        raw_path.unlink(missing_ok=True)
+        return mp3_path, False
     except ValueError:
+        raw_path.unlink(missing_ok=True)
         raise
     except Exception:
+        raw_path.unlink(missing_ok=True)
         _AUDIO_STREAM_CACHE.pop(source_url, None)
         return None
 
 
+async def _resolve_matched_url_parallel(
+    source_url: str,
+    artist: str,
+    title: str,
+    duration: int | None,
+    skip_soundcloud: bool = False,
+) -> list[tuple[str, str]]:
+    """Run Odesli (2.5s timeout) and YouTube search in parallel; return prioritized (url, origin) list."""
+    odesli_task = asyncio.create_task(_lookup_odesli_links(source_url))
+    yt_task: asyncio.Task[str] | None = None
+    if artist or title:
+        yt_task = asyncio.create_task(asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration))
+
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    try:
+        odesli_links = await odesli_task
+        platforms = [("youtubeMusic", "odesli_youtube_music"), ("youtube", "odesli_youtube")]
+        if not skip_soundcloud:
+            platforms.append(("soundcloud", "odesli_soundcloud"))
+        for key, label in platforms:
+            u = odesli_links.get(key)
+            if u and u not in seen:
+                seen.add(u)
+                candidates.append((u, label))
+    except Exception:
+        pass
+
+    if candidates:
+        if yt_task is not None and not yt_task.done():
+            yt_task.cancel()
+        return candidates
+
+    if yt_task is not None:
+        try:
+            yt_url = await yt_task
+            if yt_url and yt_url not in seen:
+                candidates.append((yt_url, "youtube_match"))
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+    return candidates
+
+
+def _same_loop_active_task(source_url: str) -> asyncio.Task[None] | None:
+    if _ACTIVE_PREFETCH is None or _ACTIVE_PREFETCH[0] != source_url:
+        return None
+    task = _ACTIVE_PREFETCH[1]
+    if task.done():
+        return None
+    try:
+        if task.get_loop() is not asyncio.get_running_loop():
+            return None
+    except RuntimeError:
+        return None
+    return task
+
+
+def schedule_audio_prefetch(
+    source_url: str,
+    service: str = "",
+    artist: str = "",
+    title: str = "",
+    duration: int | None = None,
+) -> None:
+    """Prefetch stream URL + ready 320kbps MP3 in background while the user reviews track tags."""
+    global _ACTIVE_PREFETCH
+    if not source_url or _get_prefetched_file(source_url, 320):
+        return
+    if _ACTIVE_PREFETCH is not None:
+        prev_url, prev_task = _ACTIVE_PREFETCH
+        try:
+            same_loop = prev_task.get_loop() is asyncio.get_running_loop()
+        except RuntimeError:
+            same_loop = False
+        if same_loop and prev_url == source_url and not prev_task.done():
+            return
+        if same_loop and not prev_task.done():
+            prev_task.cancel()
+
+    async def _run() -> None:
+        work_dir: Path | None = None
+        try:
+            target_url = source_url
+            origin = f"{service or 'audio'}_prefetched"
+            if service in ("spotify", "yandex", "apple_music", "deezer", "soundcloud_drm"):
+                matched = await _resolve_matched_url_parallel(
+                    source_url,
+                    artist,
+                    title,
+                    duration,
+                    skip_soundcloud=(service == "soundcloud_drm"),
+                )
+                if not matched:
+                    return
+                target_url, base_origin = matched[0]
+                origin = f"{base_origin}_prefetched"
+
+            res = await asyncio.to_thread(_resolve_direct_audio_stream_sync, target_url)
+            if not res:
+                return
+            _store_cached_stream(source_url, res[0], res[1])
+            if res[0] == "__REJECTED__":
+                return
+
+            _PREFETCH_DIR.mkdir(parents=True, exist_ok=True)
+            work_dir = Path(tempfile.mkdtemp(prefix="pf_", dir=_PREFETCH_DIR))
+            dl = await _download_stream_to_mp3(source_url, res[0], res[1], work_dir, bitrate=320)
+            if dl:
+                ready_mp3, is_native = dl
+                digest = hashlib.sha256(source_url.encode()).hexdigest()[:16]
+                final_path = _PREFETCH_DIR / f"{digest}.mp3"
+                ready_mp3.replace(final_path)
+                _store_prefetched_file(source_url, final_path, 0 if is_native else 320, origin)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    _ACTIVE_PREFETCH = (source_url, asyncio.create_task(_run()))
+
+
+async def _await_or_get_prefetched_file(source_url: str, bitrate: int) -> tuple[Path, str] | None:
+    cached = _get_prefetched_file(source_url, bitrate)
+    if cached:
+        return cached
+    task = _same_loop_active_task(source_url)
+    if task is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=45.0)
+        except Exception:
+            pass
+        return _get_prefetched_file(source_url, bitrate)
+    return None
+
+
+async def _await_or_get_cached_stream(source_url: str) -> tuple[str, dict[str, str]] | None:
+    cached = _get_cached_stream(source_url)
+    if cached:
+        return cached
+    task = _same_loop_active_task(source_url)
+    if task is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=45.0)
+        except Exception:
+            pass
+        return _get_cached_stream(source_url)
+    return None
+
+
+async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitrate: int) -> Path | None:
+    cached = await _await_or_get_cached_stream(source_url)
+    if not cached:
+        return None
+    dl = await _download_stream_to_mp3(source_url, cached[0], cached[1], tmp_dir, bitrate)
+    return dl[0] if dl else None
+
+
 def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -> Path:
-    out_tmpl = str(tmp_dir / "track.%(ext)s")
+    out_tmpl = str(tmp_dir / "raw_ytdlp.%(ext)s")
+    is_sc = "soundcloud.com" in source_url.lower()
+    fmt = "bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best" if is_sc else "bestaudio/best"
 
     def _run(clients: list[str] | None) -> Path:
         opts = {
             **_yt_dlp_common_opts(clients),
-            "format": "bestaudio/best",
+            "format": fmt,
             "outtmpl": out_tmpl,
             "max_filesize": MAX_AUDIO_SIZE_MB * 1024 * 1024,
             "match_filter": _make_limit_filter(MAX_AUDIO_DURATION_SEC, MAX_AUDIO_SIZE_MB, "audio"),
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": str(bitrate),
-                }
-            ],
-            "postprocessor_args": {
-                "extractaudio": ["-compression_level", "9"],
-            },
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([source_url])
-        mp3_files = list(tmp_dir.glob("*.mp3"))
-        if not mp3_files:
-            raise RuntimeError("Не удалось сконвертировать аудио в MP3.")
-        return mp3_files[0]
+        downloaded = [p for p in tmp_dir.glob("raw_ytdlp.*") if not p.name.endswith(".part")]
+        if not downloaded:
+            raise RuntimeError("Не удалось скачать аудиопоток.")
+        raw_file = downloaded[0]
+        mp3_path = tmp_dir / "track.mp3"
+        if _is_native_mp3_bytes(raw_file):
+            raw_file.rename(mp3_path)
+            return mp3_path
+        _encode_to_mp3_sync(raw_file, mp3_path, bitrate)
+        raw_file.unlink(missing_ok=True)
+        return mp3_path
 
     try:
         return _run(["tv_samsung"])
@@ -598,8 +756,9 @@ async def download_tagged_mp3(
     duration: int | None = None,
     bitrate: int = 320,
     custom_cover_bytes: bytes | None = None,
-) -> tuple[Path, Path, str, str]:
-    """Download MP3, write clean ID3v2.3 tags + square cover, return (tmp_dir, mp3_path, filename, audio_origin)."""
+) -> tuple[Path, Path, str, str, str]:
+    """Download MP3, write clean ID3v2.3 tags + square cover, return (tmp_dir, mp3_path, filename, origin, timing)."""
+    t0 = time.monotonic()
     clean_url = validate_url(url)
     resolved_service = service or detect_service(clean_url)
     bitrate = bitrate if bitrate in VALID_BITRATES else 320
@@ -618,51 +777,57 @@ async def download_tagged_mp3(
             audio_origin = resolved_service
 
             async def _download_via_odesli_or_search(skip_soundcloud: bool = False) -> tuple[Path, str]:
-                odesli_links = await _lookup_odesli_links(clean_url)
-                platforms = [
-                    ("youtubeMusic", "odesli_youtube_music"),
-                    ("youtube", "odesli_youtube"),
-                ]
-                if not skip_soundcloud:
-                    platforms.append(("soundcloud", "odesli_soundcloud"))
-                for platform_key, origin_label in platforms:
-                    matched_url = odesli_links.get(platform_key)
-                    if not matched_url:
-                        continue
+                matched_list = await _resolve_matched_url_parallel(
+                    clean_url, artist, title, duration, skip_soundcloud=skip_soundcloud
+                )
+                last_err: Exception | None = None
+                used_yt_search = any(lbl == "youtube_match" for _, lbl in matched_list)
+
+                for matched_url, origin_label in matched_list:
                     try:
                         out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
                         return out, origin_label
                     except ValueError:
                         raise
-                    except Exception:
+                    except Exception as exc:
+                        last_err = exc
                         continue
 
-                try:
-                    yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-                    out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
-                    return out, "youtube_match"
-                except ValueError:
-                    raise
-                except Exception as yt_err:
-                    if not skip_soundcloud:
-                        try:
-                            sc_url = await asyncio.to_thread(
-                                _find_best_soundcloud_audio_url_sync, artist, title, duration
-                            )
-                            out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
-                            return out, "soundcloud_match"
-                        except ValueError:
-                            raise
-                        except Exception:
-                            pass
-                    if _is_youtube_auth_error(yt_err):
+                if not used_yt_search and (artist or title):
+                    try:
+                        yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
+                        out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+                        return out, "youtube_match"
+                    except ValueError:
+                        raise
+                    except Exception as exc:
+                        last_err = exc
+
+                if not skip_soundcloud and (artist or title):
+                    try:
+                        sc_url = await asyncio.to_thread(_find_best_soundcloud_audio_url_sync, artist, title, duration)
+                        out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
+                        return out, "soundcloud_match"
+                    except ValueError:
+                        raise
+                    except Exception:
+                        pass
+
+                if last_err is not None:
+                    if _is_youtube_auth_error(last_err):
                         raise RuntimeError(
                             "YouTube запросил авторизацию с IP сервера (и трек не найден на SoundCloud). "
-                            "Добавьте файл cookies.txt в Render → Environment → Secret Files."
-                        ) from yt_err
-                    raise yt_err
+                            "Проверьте файл cookies.txt."
+                        ) from last_err
+                    raise last_err
+                raise ValueError(f"Не удалось найти аудио для «{artist} - {title}».")
 
-            if resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
+            t_audio_start = time.monotonic()
+            prefetched = await _await_or_get_prefetched_file(clean_url, bitrate)
+            if prefetched is not None:
+                shutil.copyfile(prefetched[0], mp3_path)
+                audio_origin = prefetched[1]
+            elif resolved_service == "yandex" and await _try_yandex_direct_mp3(track_id, mp3_path):
                 audio_origin = "yandex_direct"
             elif resolved_service in ("spotify", "yandex", "apple_music", "deezer", "soundcloud_drm"):
                 cached_mp3 = await _try_download_from_cached_stream(clean_url, tmp_dir, bitrate)
@@ -688,11 +853,11 @@ async def download_tagged_mp3(
                             mp3_path, audio_origin = await _download_via_odesli_or_search(skip_soundcloud=True)
                         elif _is_youtube_auth_error(exc):
                             raise RuntimeError(
-                                "YouTube запросил авторизацию с IP сервера. "
-                                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                                "YouTube запросил авторизацию с IP сервера. Проверьте файл cookies.txt."
                             ) from exc
                         else:
                             raise
+            t_audio = time.monotonic() - t_audio_start
 
             cover_bytes = custom_cover_bytes
             if cover_task is not None:
@@ -711,9 +876,14 @@ async def download_tagged_mp3(
                 if cover_url:
                     cover_bytes = await _fetch_cover_bytes(cover_url)
 
+            t_tag_start = time.monotonic()
             await asyncio.to_thread(tag_mp3, mp3_path, title, artist, album, cover_bytes)
+            t_tag = time.monotonic() - t_tag_start
+            t_total = time.monotonic() - t0
+            timing = f"total={t_total:.2f}s, audio={t_audio:.2f}s, tag={t_tag:.2f}s"
+
             filename = build_audio_filename(artist, title, "mp3")
-            return tmp_dir, mp3_path, filename, audio_origin
+            return tmp_dir, mp3_path, filename, audio_origin, timing
         except Exception:
             if cover_task is not None and not cover_task.done():
                 cover_task.cancel()

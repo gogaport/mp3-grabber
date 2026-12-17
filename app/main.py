@@ -41,7 +41,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Audio-Source"],
+    expose_headers=["Content-Disposition", "X-Audio-Source", "X-Timing"],
 )
 
 
@@ -149,7 +149,7 @@ async def api_download_mp3(
     album = album[:200]
 
     try:
-        tmp_dir, mp3_path, filename, audio_origin = await download_tagged_mp3(
+        tmp_dir, mp3_path, filename, audio_origin, timing = await download_tagged_mp3(
             url=url,
             title=title,
             artist=artist,
@@ -172,6 +172,7 @@ async def api_download_mp3(
         headers={
             "Content-Disposition": content_disposition_header(filename),
             "X-Audio-Source": audio_origin,
+            "X-Timing": timing,
         },
         background=BackgroundTask(shutil.rmtree, tmp_dir, True),
     )

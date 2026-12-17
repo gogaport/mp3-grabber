@@ -689,6 +689,41 @@ def test_native_mp3_detection(tmp_path: Path):
     assert _is_native_mp3_bytes(webm_file) is False
 
 
+def test_prefetched_mp3_cache_and_timing_header(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    from app.media import _PREFETCHED_FILES, _store_prefetched_file
+
+    cached_mp3 = tmp_path / "prefetched.mp3"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1", "-q:a", "2", str(cached_mp3)],
+        check=True,
+        capture_output=True,
+    )
+    track_url = "https://open.spotify.com/track/prefetchtest123"
+    _store_prefetched_file(track_url, cached_mp3, 320, "odesli_youtube_music_prefetched")
+
+    # Fail if any network/yt-dlp path is touched — cached MP3 must serve directly.
+    monkeypatch.setattr(
+        "app.media._download_mp3_via_ytdlp_sync",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not invoke yt-dlp on prefetched hit")),
+    )
+    try:
+        resp = client.post(
+            "/api/download/mp3",
+            data={
+                "url": track_url,
+                "service": "spotify",
+                "title": "Prefetch Song",
+                "artist": "Fast Artist",
+                "bitrate": "320",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers["x-audio-source"] == "odesli_youtube_music_prefetched"
+        assert "total=" in resp.headers.get("x-timing", "")
+    finally:
+        _PREFETCHED_FILES.pop(track_url, None)
+
+
 
 
 
