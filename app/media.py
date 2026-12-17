@@ -194,7 +194,7 @@ async def _try_yandex_direct_mp3(track_id: str, out_path: Path) -> bool:
         return False
 
 
-async def _lookup_odesli_links(source_url: str, timeout: float = 2.5) -> dict[str, str]:
+async def _lookup_odesli_links(source_url: str, timeout: float = 1.8) -> dict[str, str]:
     """Resolve exact official YouTube Music / YouTube / SoundCloud URLs via Song.link (Odesli) ISRC matching."""
     if not source_url:
         return {}
@@ -282,9 +282,11 @@ def _find_best_audio_url_sync(
     min_score: float = 15.0,
 ) -> str:
     opts = {
-        **_yt_dlp_common_opts(),
+        "quiet": True,
+        "no_warnings": True,
         "skip_download": True,
         "extract_flat": "in_playlist",
+        "socket_timeout": 15,
     }
     seen: set[str] = set()
     candidates: list[dict[str, Any]] = []
@@ -645,22 +647,18 @@ def schedule_audio_prefetch(
                 target_url, base_origin = matched[0]
                 origin = f"{base_origin}_prefetched"
 
-            res = await asyncio.to_thread(_resolve_direct_audio_stream_sync, target_url)
-            if not res:
-                return
-            _store_cached_stream(source_url, res[0], res[1])
-            if res[0] == "__REJECTED__":
-                return
-
             _PREFETCH_DIR.mkdir(parents=True, exist_ok=True)
             work_dir = Path(tempfile.mkdtemp(prefix="pf_", dir=_PREFETCH_DIR))
-            dl = await _download_stream_to_mp3(source_url, res[0], res[1], work_dir, bitrate=320)
-            if dl:
-                ready_mp3, is_native = dl
-                digest = hashlib.sha256(source_url.encode()).hexdigest()[:16]
-                final_path = _PREFETCH_DIR / f"{digest}.mp3"
-                ready_mp3.replace(final_path)
-                _store_prefetched_file(source_url, final_path, 0 if is_native else 320, origin)
+            try:
+                ready_mp3 = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, target_url, work_dir, 320)
+            except ValueError as limit_err:
+                _store_cached_stream(source_url, "__REJECTED__", {"reason": str(limit_err)})
+                return
+            digest = hashlib.sha256(source_url.encode()).hexdigest()[:16]
+            final_path = _PREFETCH_DIR / f"{digest}.mp3"
+            ready_mp3.replace(final_path)
+            is_native_sc = "soundcloud.com" in target_url.lower()
+            _store_prefetched_file(source_url, final_path, 0 if is_native_sc else 320, origin)
         except asyncio.CancelledError:
             raise
         except Exception:
