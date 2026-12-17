@@ -76,8 +76,14 @@ async def inspect_link(payload: InspectRequest) -> dict:
         if payload.mode == "video":
             return await inspect_video_url(payload.url)
         meta = await inspect_audio_url(payload.url)
-        if meta.kind == "track" and meta.service in ("youtube_music", "youtube") and meta.source_url:
-            schedule_audio_prefetch(meta.source_url)
+        if meta.kind == "track" and meta.source_url:
+            schedule_audio_prefetch(
+                meta.source_url,
+                service=meta.service,
+                artist=meta.artist,
+                title=meta.title,
+                duration=meta.duration,
+            )
         return meta.to_dict()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

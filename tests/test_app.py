@@ -673,6 +673,22 @@ def test_soundcloud_drm_fallback_inspect_and_download(monkeypatch: pytest.Monkey
     assert dl.headers["x-audio-source"] == "youtube_match"
 
 
+def test_native_mp3_detection(tmp_path: Path):
+    from app.media import _is_native_mp3_bytes
+
+    id3_file = tmp_path / "id3.mp3"
+    id3_file.write_bytes(b"ID3\x03\x00\x00" + b"\x00" * 32)
+    assert _is_native_mp3_bytes(id3_file) is True
+
+    frame_file = tmp_path / "frame.mp3"
+    frame_file.write_bytes(b"\xff\xfb\x90\x00" + b"\x00" * 32)
+    assert _is_native_mp3_bytes(frame_file) is True
+
+    webm_file = tmp_path / "audio.webm"
+    webm_file.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 32)
+    assert _is_native_mp3_bytes(webm_file) is False
+
+
 
 
 
