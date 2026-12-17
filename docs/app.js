@@ -787,62 +787,74 @@
     els.colProgressFill.style.width = "2%";
     setStatus(els.colStatus, "");
 
-    const downloadedFiles = [];
+    const orderedResults = new Array(total);
     let failedCount = 0;
     let doneCount = 0;
+    let nextCursor = 0;
+    const CONCURRENCY = Math.min(2, total);
 
-    for (const idx of selectedIndices) {
-      if (controller.signal.aborted) break;
-      const tr = data.tracks[idx];
-      const row = els.colTrackList.querySelector(`.col-track-row[data-index="${idx}"]`);
-      const st = row?.querySelector(".col-track-state");
-      const label = tr.artist ? `${tr.artist} – ${tr.title}` : tr.title;
+    async function worker() {
+      while (true) {
+        if (controller.signal.aborted) break;
+        const pos = nextCursor++;
+        if (pos >= total) break;
 
-      els.colProgressText.textContent = `Скачиваем ${doneCount + 1} из ${total}: ${label}`;
-      if (row) {
-        row.classList.remove("is-done", "is-err");
-        row.classList.add("is-active");
-        row.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      }
-      if (st) {
-        st.className = "col-track-state";
-        st.textContent = "…";
-      }
+        const idx = selectedIndices[pos];
+        const tr = data.tracks[idx];
+        const row = els.colTrackList.querySelector(`.col-track-row[data-index="${idx}"]`);
+        const st = row?.querySelector(".col-track-state");
+        const label = tr.artist ? `${tr.artist} – ${tr.title}` : tr.title;
 
-      try {
-        const { blob, filename } = await fetchSingleTrackMp3(tr, bitrate, controller.signal);
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        downloadedFiles.push({ name: filename, bytes });
+        els.colProgressText.textContent = `Скачиваем (${doneCount}/${total}): ${label}`;
         if (row) {
-          row.classList.remove("is-active");
-          row.classList.add("is-done");
+          row.classList.remove("is-done", "is-err");
+          row.classList.add("is-active");
+          row.scrollIntoView({ block: "nearest", behavior: "smooth" });
         }
         if (st) {
-          st.className = "col-track-state ok";
-          st.textContent = "✓";
-          st.title = filename;
+          st.className = "col-track-state";
+          st.textContent = "…";
         }
-      } catch (err) {
-        if (controller.signal.aborted) {
-          if (row) row.classList.remove("is-active");
-          if (st) st.textContent = "";
-          break;
-        }
-        failedCount += 1;
-        if (row) {
-          row.classList.remove("is-active");
-          row.classList.add("is-err");
-        }
-        if (st) {
-          st.className = "col-track-state err";
-          st.textContent = "✕";
-          st.title = err.message || "Не удалось скачать";
-        }
-      }
 
-      doneCount += 1;
-      els.colProgressFill.style.width = `${Math.round((doneCount / total) * 100)}%`;
+        try {
+          const { blob, filename } = await fetchSingleTrackMp3(tr, bitrate, controller.signal);
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          orderedResults[pos] = { name: filename, bytes };
+          if (row) {
+            row.classList.remove("is-active");
+            row.classList.add("is-done");
+          }
+          if (st) {
+            st.className = "col-track-state ok";
+            st.textContent = "✓";
+            st.title = filename;
+          }
+        } catch (err) {
+          if (controller.signal.aborted) {
+            if (row) row.classList.remove("is-active");
+            if (st) st.textContent = "";
+            break;
+          }
+          failedCount += 1;
+          if (row) {
+            row.classList.remove("is-active");
+            row.classList.add("is-err");
+          }
+          if (st) {
+            st.className = "col-track-state err";
+            st.textContent = "✕";
+            st.title = err.message || "Не удалось скачать";
+          }
+        }
+
+        doneCount += 1;
+        els.colProgressFill.style.width = `${Math.round((doneCount / total) * 100)}%`;
+        els.colProgressText.textContent = `Готово ${doneCount} из ${total}...`;
+      }
     }
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+    const downloadedFiles = orderedResults.filter(Boolean);
 
     const wasAborted = controller.signal.aborted;
     state.collectionAbort = null;
