@@ -5,10 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MP3 Grabber — Скачать музыку в MP3 и видео с YouTube в MP4</title>
   <meta name="description" content="Скачивайте треки в MP3 из Spotify, Яндекс Музыки, YouTube Music и SoundCloud с обложкой и правильными тегами, а также видео с YouTube в MP4 до 4K." />
+  <meta name="theme-color" content="#0d1015" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1015'/%3E%3Cpath d='M13 22V10l10-2v12' stroke='%232ea6ff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10.5' cy='22.5' r='2.5' stroke='%232ea6ff' stroke-width='2.2' fill='none'/%3E%3Ccircle cx='20.5' cy='20.5' r='2.5' stroke='%232ea6ff' stroke-width='2.2' fill='none'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -90,6 +93,14 @@
           <span>Deezer</span>
         </div>
 
+        <div id="historySection" class="history-section hidden" aria-label="Недавние запросы">
+          <div class="history-head">
+            <span class="history-label">Недавние</span>
+            <button type="button" id="clearHistoryBtn" class="history-clear">Очистить</button>
+          </div>
+          <div id="historyList" class="history-list"></div>
+        </div>
+
         <div id="errorBox" class="error-box hidden" role="alert"></div>
       </section>
 
@@ -97,17 +108,35 @@
       <section id="audioResult" class="panel result-panel hidden" aria-label="Настройка тегов и скачивание MP3">
         <div class="section-head">
           <span class="section-label">Предпросмотр трека</span>
-          <span id="audioServiceTag" class="meta-pill"></span>
+          <div class="section-head-pills">
+            <span id="tgPreviewPill" class="meta-pill meta-pill-accent hidden">Превью 30с</span>
+            <span id="audioServiceTag" class="meta-pill"></span>
+          </div>
         </div>
 
-        <div class="tg-stage">
+        <!-- MULTI-RESULT SEARCH PICKER -->
+        <div id="searchAlternatives" class="search-alts hidden" aria-label="Результаты поиска">
+          <button type="button" id="toggleAltsBtn" class="search-alts-toggle" aria-expanded="false">
+            <span id="altToggleLabel">Другие варианты поиска</span>
+            <svg class="alt-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="altList" class="alt-list hidden" role="list"></div>
+        </div>
+
+        <div id="tgStage" class="tg-stage">
           <div class="tg-bubble">
-            <button type="button" id="coverPickBtn" class="tg-cover-btn" title="Нажмите, чтобы загрузить свою обложку">
+            <button type="button" id="coverPickBtn" class="tg-cover-btn" title="Нажмите, чтобы прослушать превью или заменить обложку">
               <img id="tgCoverImg" class="tg-cover-img hidden" alt="Обложка трека" />
               <div id="tgCoverFallback" class="tg-cover-fallback" aria-hidden="true">♪</div>
               <span class="tg-play-overlay" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                <svg id="tgPlayIcon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                   <path d="M8 5.14v14l11-7-11-7z"/>
+                </svg>
+                <svg id="tgPauseIcon" class="hidden" width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="6" y="5" width="4" height="14" rx="1"/>
+                  <rect x="14" y="5" width="4" height="14" rx="1"/>
                 </svg>
               </span>
               <span class="tg-dl-badge" aria-hidden="true">
@@ -131,16 +160,27 @@
               </div>
             </div>
           </div>
-          <p class="tg-hint">Нажмите на круглую обложку, чтобы при желании заменить её своей картинкой.</p>
+          <p id="tgHint" class="tg-hint">Перетащите картинку сюда или нажмите Ctrl+V, чтобы заменить обложку.</p>
           <input type="file" id="coverFileInput" accept="image/*" class="hidden" />
         </div>
 
         <form id="audioDownloadForm" class="tag-form" novalidate>
-          <div class="field-grid">
+          <div class="field-grid field-grid-swap">
             <label class="field">
               <span>Исполнитель (через запятую)</span>
               <input type="text" id="artistInput" placeholder="NEET, h4rtbrkr, DethTech" />
             </label>
+            <button
+              type="button"
+              id="swapArtistTitleBtn"
+              class="swap-btn"
+              title="Поменять местами исполнителя и название"
+              aria-label="Поменять местами исполнителя и название"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M7 16l-4-4 4-4M3 12h18M17 8l4 4-4 4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
             <label class="field">
               <span>Название трека</span>
               <input type="text" id="titleInput" placeholder="From the Dirt" required />
@@ -164,6 +204,7 @@
 
           <div class="cover-actions">
             <button type="button" id="changeCoverBtn" class="btn-ghost btn-sm">Загрузить свою обложку</button>
+            <button type="button" id="downloadCoverBtn" class="btn-ghost btn-sm hidden">Скачать обложку</button>
             <button type="button" id="resetCoverBtn" class="btn-ghost btn-sm hidden">Вернуть оригинал</button>
             <span id="customCoverName" class="muted-note"></span>
           </div>
@@ -212,6 +253,7 @@
               <option value="256">256 kbps</option>
               <option value="192">192 kbps</option>
             </select>
+            <button type="button" id="colRetryFailedBtn" class="btn-ghost btn-sm hidden">Повторить ошибки</button>
             <button type="button" id="colCancelBtn" class="btn-ghost btn-sm hidden">Остановить</button>
             <button type="button" id="colDownloadZipBtn" class="btn-primary">
               <span class="btn-label">Скачать ZIP</span>
@@ -249,15 +291,29 @@
           <div id="qualityGrid" class="quality-grid" role="radiogroup" aria-label="Качество видео"></div>
         </div>
 
+        <div id="videoProgressWrap" class="video-progress hidden">
+          <div class="col-progress-track">
+            <div id="videoProgressFill" class="col-progress-fill"></div>
+          </div>
+          <div class="video-progress-row">
+            <span id="videoProgressText" class="col-progress-text">Подготовка...</span>
+            <span id="videoProgressMeta" class="video-progress-meta"></span>
+          </div>
+        </div>
+
         <div class="download-bar">
           <div class="filename-preview">
             <span class="filename-label">Формат:</span>
             <code id="videoFormatSummary">MP4 · Full HD (1080p)</code>
           </div>
-          <button type="button" id="downloadMp4Btn" class="btn-primary btn-lg">
-            <span class="btn-label">Скачать MP4</span>
-            <span class="spinner hidden" aria-hidden="true"></span>
-          </button>
+          <div class="video-dl-actions">
+            <a id="videoRedownloadLink" class="btn-ghost btn-sm hidden" download>Сохранить ещё раз</a>
+            <button type="button" id="videoCancelBtn" class="btn-ghost btn-sm hidden">Отменить</button>
+            <button type="button" id="downloadMp4Btn" class="btn-primary btn-lg">
+              <span class="btn-label">Скачать MP4</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </div>
         </div>
         <div id="videoStatus" class="status-line hidden" role="status"></div>
       </section>

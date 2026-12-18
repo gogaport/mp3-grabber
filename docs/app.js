@@ -1,17 +1,35 @@
 (() => {
   const STORAGE_API_KEY = "mp3_grabber_api_base";
+  const STORAGE_PREFS_KEY = "mp3_grabber_prefs";
+  const STORAGE_HISTORY_KEY = "mp3_grabber_history";
+  const MAX_HISTORY_ITEMS = 15;
+
+  const savedPrefs = loadPrefs();
 
   const state = {
     mode: "audio", // "audio" | "video"
     apiBase: resolveInitialApiBase(),
     audioData: null,
+    searchCandidates: [],
+    selectedCandidateIdx: 0,
     collectionData: null,
     collectionAbort: null,
+    collectionSessionFiles: new Map(), // trackIndex -> { name, bytes }
+    collectionFailedIndices: [],
     customCoverFile: null,
     customCoverObjectUrl: null,
     videoData: null,
-    selectedQuality: 1080,
+    selectedQuality: savedPrefs.videoQuality || 1080,
+    activeVideoJobId: null,
+    activeVideoEventSource: null,
+    activeVideoPollTimer: null,
+    previewUrl: "",
+    previewButtonEl: null,
+    previewUsedProxy: false,
   };
+
+  const previewAudio = new Audio();
+  previewAudio.preload = "none";
 
   // DOM refs
   const els = {
@@ -23,23 +41,37 @@
     pasteBtn: document.getElementById("pasteBtn"),
     inspectBtn: document.getElementById("inspectBtn"),
     supportedServices: document.getElementById("supportedServices"),
+    historySection: document.getElementById("historySection"),
+    historyList: document.getElementById("historyList"),
+    clearHistoryBtn: document.getElementById("clearHistoryBtn"),
     errorBox: document.getElementById("errorBox"),
 
     audioResult: document.getElementById("audioResult"),
     audioServiceTag: document.getElementById("audioServiceTag"),
+    tgPreviewPill: document.getElementById("tgPreviewPill"),
+    searchAlternatives: document.getElementById("searchAlternatives"),
+    toggleAltsBtn: document.getElementById("toggleAltsBtn"),
+    altToggleLabel: document.getElementById("altToggleLabel"),
+    altList: document.getElementById("altList"),
+    tgStage: document.getElementById("tgStage"),
     coverPickBtn: document.getElementById("coverPickBtn"),
+    tgPlayIcon: document.getElementById("tgPlayIcon"),
+    tgPauseIcon: document.getElementById("tgPauseIcon"),
     tgCoverImg: document.getElementById("tgCoverImg"),
     tgCoverFallback: document.getElementById("tgCoverFallback"),
     tgTitleLine: document.getElementById("tgTitleLine"),
     tgStats: document.getElementById("tgStats"),
     tgClock: document.getElementById("tgClock"),
+    tgHint: document.getElementById("tgHint"),
     coverFileInput: document.getElementById("coverFileInput"),
     audioDownloadForm: document.getElementById("audioDownloadForm"),
     artistInput: document.getElementById("artistInput"),
+    swapArtistTitleBtn: document.getElementById("swapArtistTitleBtn"),
     titleInput: document.getElementById("titleInput"),
     albumInput: document.getElementById("albumInput"),
     bitrateSelect: document.getElementById("bitrateSelect"),
     changeCoverBtn: document.getElementById("changeCoverBtn"),
+    downloadCoverBtn: document.getElementById("downloadCoverBtn"),
     resetCoverBtn: document.getElementById("resetCoverBtn"),
     customCoverName: document.getElementById("customCoverName"),
     audioFilenamePreview: document.getElementById("audioFilenamePreview"),
@@ -56,6 +88,7 @@
     colTruncatedNote: document.getElementById("colTruncatedNote"),
     colSelectAll: document.getElementById("colSelectAll"),
     colBitrateSelect: document.getElementById("colBitrateSelect"),
+    colRetryFailedBtn: document.getElementById("colRetryFailedBtn"),
     colCancelBtn: document.getElementById("colCancelBtn"),
     colDownloadZipBtn: document.getElementById("colDownloadZipBtn"),
     colProgressWrap: document.getElementById("colProgressWrap"),
@@ -70,7 +103,13 @@
     videoTitle: document.getElementById("videoTitle"),
     videoChannel: document.getElementById("videoChannel"),
     qualityGrid: document.getElementById("qualityGrid"),
+    videoProgressWrap: document.getElementById("videoProgressWrap"),
+    videoProgressFill: document.getElementById("videoProgressFill"),
+    videoProgressText: document.getElementById("videoProgressText"),
+    videoProgressMeta: document.getElementById("videoProgressMeta"),
     videoFormatSummary: document.getElementById("videoFormatSummary"),
+    videoRedownloadLink: document.getElementById("videoRedownloadLink"),
+    videoCancelBtn: document.getElementById("videoCancelBtn"),
     downloadMp4Btn: document.getElementById("downloadMp4Btn"),
     videoStatus: document.getElementById("videoStatus"),
 
@@ -93,6 +132,98 @@
     const configured = (window.MP3_GRABBER_API_BASE || "").trim();
     if (configured) return configured.replace(/\/+$/, "");
     return "";
+  }
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_PREFS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function savePrefs(patch) {
+    try {
+      const next = { ...loadPrefs(), ...patch };
+      localStorage.setItem(STORAGE_PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function loadHistory() {
+    try {
+      const raw = localStorage.getItem(STORAGE_HISTORY_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function addHistoryItem({ query, label, mode }) {
+    const cleanQuery = (query || "").trim();
+    const cleanLabel = (label || cleanQuery).trim();
+    if (!cleanQuery) return;
+    const item = {
+      query: cleanQuery,
+      label: cleanLabel.slice(0, 72),
+      mode: mode === "video" ? "video" : "audio",
+      ts: Date.now(),
+    };
+    const items = loadHistory().filter(
+      (entry) => !(entry.query === item.query && entry.mode === item.mode)
+    );
+    items.unshift(item);
+    try {
+      localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(items.slice(0, MAX_HISTORY_ITEMS)));
+    } catch {
+      // ignore
+    }
+    renderHistory();
+  }
+
+  function renderHistory() {
+    const items = loadHistory();
+    els.historyList.innerHTML = "";
+    if (!items.length) {
+      els.historySection.classList.add("hidden");
+      return;
+    }
+    els.historySection.classList.remove("hidden");
+    for (const entry of items.slice(0, 8)) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "history-chip";
+      chip.title = entry.query;
+
+      const kind = document.createElement("span");
+      kind.className = "history-chip-kind";
+      kind.textContent = entry.mode === "video" ? "MP4" : "MP3";
+
+      const txt = document.createElement("span");
+      txt.className = "history-chip-text";
+      txt.textContent = entry.label || entry.query;
+
+      chip.append(kind, txt);
+      chip.addEventListener("click", () => {
+        if (state.mode !== entry.mode) switchMode(entry.mode);
+        els.urlInput.value = entry.query;
+        updateDetectedBadge();
+        runInspect();
+      });
+      els.historyList.appendChild(chip);
+    }
+  }
+
+  function applySavedPrefs() {
+    if (savedPrefs.bitrate && ["192", "256", "320"].includes(String(savedPrefs.bitrate))) {
+      els.bitrateSelect.value = String(savedPrefs.bitrate);
+      els.colBitrateSelect.value = String(savedPrefs.bitrate);
+    }
   }
 
   function apiUrl(path) {
@@ -189,7 +320,67 @@
     }
   }
 
+  // Shared 30-second audio preview player
+  function setPreviewButtonPlaying(btn, playing) {
+    if (!btn) return;
+    btn.classList.toggle("is-playing", playing);
+    if (btn === els.coverPickBtn) {
+      els.tgPlayIcon.classList.toggle("hidden", playing);
+      els.tgPauseIcon.classList.toggle("hidden", !playing);
+    } else {
+      btn.textContent = playing ? "❚❚" : "▶";
+    }
+  }
+
+  function stopPreviewPlayback() {
+    previewAudio.pause();
+    previewAudio.removeAttribute("src");
+    previewAudio.load();
+    if (state.previewButtonEl) {
+      setPreviewButtonPlaying(state.previewButtonEl, false);
+    }
+    state.previewUrl = "";
+    state.previewButtonEl = null;
+    state.previewUsedProxy = false;
+  }
+
+  function togglePreviewPlayback(url, btnEl) {
+    if (!url) return;
+    if (state.previewUrl === url && state.previewButtonEl === btnEl && !previewAudio.paused) {
+      stopPreviewPlayback();
+      return;
+    }
+    stopPreviewPlayback();
+    state.previewUrl = url;
+    state.previewButtonEl = btnEl;
+    state.previewUsedProxy = false;
+    setPreviewButtonPlaying(btnEl, true);
+    previewAudio.src = url;
+    previewAudio.play().catch(() => {
+      if (!state.previewUsedProxy && state.previewUrl === url) {
+        state.previewUsedProxy = true;
+        previewAudio.src = apiUrl(`/api/preview-proxy?url=${encodeURIComponent(url)}`);
+        previewAudio.play().catch(() => stopPreviewPlayback());
+      } else {
+        stopPreviewPlayback();
+      }
+    });
+  }
+
+  previewAudio.addEventListener("ended", stopPreviewPlayback);
+  previewAudio.addEventListener("error", () => {
+    if (state.previewUrl && !state.previewUsedProxy) {
+      const retryUrl = state.previewUrl;
+      state.previewUsedProxy = true;
+      previewAudio.src = apiUrl(`/api/preview-proxy?url=${encodeURIComponent(retryUrl)}`);
+      previewAudio.play().catch(() => stopPreviewPlayback());
+      return;
+    }
+    stopPreviewPlayback();
+  });
+
   function switchMode(newMode) {
+    stopPreviewPlayback();
     state.mode = newMode;
     const isAudio = newMode === "audio";
     els.modeAudioBtn.classList.toggle("active", isAudio);
@@ -229,6 +420,11 @@
     els.audioFilenamePreview.textContent = `${sanitizeDisplayFilename(displayLine)}.mp3`;
   }
 
+  function updateCoverActionVisibility() {
+    const hasCover = Boolean(state.customCoverFile || state.audioData?.cover_url);
+    els.downloadCoverBtn.classList.toggle("hidden", !hasCover);
+  }
+
   function setCoverPreviewSrc(src) {
     if (src) {
       els.tgCoverImg.src = src;
@@ -239,6 +435,21 @@
       els.tgCoverImg.classList.add("hidden");
       els.tgCoverFallback.classList.remove("hidden");
     }
+    updateCoverActionVisibility();
+  }
+
+  function applyCustomCoverFile(file) {
+    if (!file || !file.type.startsWith("image/")) {
+      setStatus(els.audioStatus, "Выберите корректное изображение (JPEG, PNG или WebP).", "err");
+      return;
+    }
+    if (state.customCoverObjectUrl) URL.revokeObjectURL(state.customCoverObjectUrl);
+    state.customCoverFile = file;
+    state.customCoverObjectUrl = URL.createObjectURL(file);
+    setCoverPreviewSrc(state.customCoverObjectUrl);
+    els.resetCoverBtn.classList.remove("hidden");
+    els.customCoverName.textContent = file.name || "Обложка из буфера";
+    setStatus(els.audioStatus, "");
   }
 
   function clearCustomCover() {
@@ -257,15 +468,39 @@
     }
   }
 
-  function renderAudioResult(data) {
+  function triggerRemotePrefetch(track) {
+    if (!track || !track.source_url) return;
+    fetch(apiUrl("/api/prefetch"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: track.source_url,
+        service: track.service || "",
+        artist: track.artist || "",
+        title: track.title || "",
+        duration: track.duration || null,
+      }),
+    }).catch(() => {});
+  }
+
+  function applyAudioTrackToEditor(data) {
+    stopPreviewPlayback();
     state.audioData = data;
-    state.collectionData = null;
     clearCustomCover();
 
     els.audioServiceTag.textContent = data.service_label || "Audio";
     els.artistInput.value = data.artist || "";
     els.titleInput.value = data.title || "";
     els.albumInput.value = data.album || "";
+
+    const hasPreview = Boolean(data.preview_url);
+    els.tgPreviewPill.classList.toggle("hidden", !hasPreview);
+    els.coverPickBtn.title = hasPreview
+      ? "Нажмите, чтобы прослушать 30-сек превью"
+      : "Нажмите, чтобы загрузить свою обложку";
+    els.tgHint.textContent = hasPreview
+      ? "Нажмите ▶ на обложке для 30-сек превью. Перетащите картинку сюда или нажмите Ctrl+V, чтобы заменить обложку."
+      : "Нажмите на обложку, перетащите картинку сюда или нажмите Ctrl+V, чтобы заменить её.";
 
     if (data.cover_url) {
       setCoverPreviewSrc(apiUrl(`/api/cover-proxy?url=${encodeURIComponent(data.cover_url)}`));
@@ -275,6 +510,104 @@
 
     updateTelegramPreview();
     setStatus(els.audioStatus, "");
+  }
+
+  function renderSearchAlternatives(candidates, selectedIdx) {
+    els.altList.innerHTML = "";
+    if (!candidates || candidates.length <= 1) {
+      els.searchAlternatives.classList.add("hidden");
+      return;
+    }
+
+    els.searchAlternatives.classList.remove("hidden");
+    els.altToggleLabel.textContent = `Не тот трек? Ещё варианты (${candidates.length})`;
+
+    candidates.forEach((cand, idx) => {
+      const row = document.createElement("div");
+      row.className = `alt-item${idx === selectedIdx ? " is-selected" : ""}`;
+      row.setAttribute("role", "listitem");
+
+      if (cand.cover_url) {
+        const img = document.createElement("img");
+        img.className = "alt-cover";
+        img.alt = "";
+        img.loading = "lazy";
+        img.src = apiUrl(`/api/cover-proxy?url=${encodeURIComponent(cand.cover_url)}`);
+        img.addEventListener("error", () => {
+          const fb = document.createElement("div");
+          fb.className = "alt-cover-fallback";
+          fb.textContent = "♪";
+          img.replaceWith(fb);
+        });
+        row.appendChild(img);
+      } else {
+        const fb = document.createElement("div");
+        fb.className = "alt-cover-fallback";
+        fb.textContent = "♪";
+        row.appendChild(fb);
+      }
+
+      const main = document.createElement("div");
+      main.className = "alt-main";
+      const tEl = document.createElement("div");
+      tEl.className = "alt-title";
+      tEl.textContent = cand.title || "Без названия";
+      const sEl = document.createElement("div");
+      sEl.className = "alt-sub";
+      const srcTag = (cand.service_label || "").replace(/^Поиск\s*·\s*/, "");
+      sEl.textContent = [cand.artist || "Неизвестный", srcTag].filter(Boolean).join(" · ");
+      main.append(tEl, sEl);
+      row.appendChild(main);
+
+      if (cand.duration) {
+        const dur = document.createElement("span");
+        dur.className = "alt-dur";
+        dur.textContent = formatDuration(cand.duration);
+        row.appendChild(dur);
+      }
+
+      if (cand.preview_url) {
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "alt-play-btn";
+        playBtn.textContent = "▶";
+        playBtn.title = "Прослушать 30-сек превью";
+        playBtn.setAttribute("aria-label", "Прослушать превью");
+        playBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          togglePreviewPlayback(cand.preview_url, playBtn);
+        });
+        row.appendChild(playBtn);
+      }
+
+      row.addEventListener("click", () => {
+        if (state.selectedCandidateIdx === idx) return;
+        state.selectedCandidateIdx = idx;
+        applyAudioTrackToEditor(cand);
+        triggerRemotePrefetch(cand);
+        els.altList.querySelectorAll(".alt-item").forEach((el, i) => {
+          el.classList.toggle("is-selected", i === idx);
+        });
+      });
+
+      els.altList.appendChild(row);
+    });
+  }
+
+  function renderAudioResult(data) {
+    state.collectionData = null;
+    const alts = Array.isArray(data.alternatives) ? data.alternatives : [];
+    const primary = { ...data };
+    delete primary.alternatives;
+    state.searchCandidates = alts.length ? [primary, ...alts] : [primary];
+    state.selectedCandidateIdx = 0;
+
+    // Collapse alternatives by default unless multiple exist (show toggle bar; expand on click)
+    els.toggleAltsBtn.setAttribute("aria-expanded", "false");
+    els.altList.classList.add("hidden");
+    renderSearchAlternatives(state.searchCandidates, 0);
+    applyAudioTrackToEditor(primary);
+
     els.collectionResult.classList.add("hidden");
     els.videoResult.classList.add("hidden");
     els.audioResult.classList.remove("hidden");
@@ -376,6 +709,16 @@
     return `${n} треков`;
   }
 
+  function updateCollectionRetryButton() {
+    const failedCount = state.collectionFailedIndices.length;
+    if (failedCount > 0 && !state.collectionAbort) {
+      els.colRetryFailedBtn.textContent = `Повторить ошибки (${failedCount})`;
+      els.colRetryFailedBtn.classList.remove("hidden");
+    } else {
+      els.colRetryFailedBtn.classList.add("hidden");
+    }
+  }
+
   function updateCollectionSelectedButton() {
     const checks = Array.from(els.colTrackList.querySelectorAll(".col-track-check"));
     const selected = checks.filter((c) => c.checked).length;
@@ -415,11 +758,14 @@
   }
 
   function renderCollectionResult(data) {
+    stopPreviewPlayback();
     if (state.collectionAbort) {
       state.collectionAbort.abort();
       state.collectionAbort = null;
     }
     state.collectionData = data;
+    state.collectionSessionFiles = new Map();
+    state.collectionFailedIndices = [];
     state.audioData = null;
 
     const kindLabel = data.collection_type === "album" ? "Альбом" : "Плейлист";
@@ -449,6 +795,7 @@
     els.colProgressWrap.classList.add("hidden");
     els.colProgressFill.style.width = "0%";
     els.colCancelBtn.classList.add("hidden");
+    updateCollectionRetryButton();
     setStatus(els.colStatus, "");
 
     els.colTrackList.innerHTML = "";
@@ -516,7 +863,18 @@
         }
       });
 
-      row.append(check, num, main, dur, st, dlBtn);
+      row.append(check, num, main);
+      if (tr.preview_url) {
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "col-track-play";
+        playBtn.textContent = "▶";
+        playBtn.title = "Превью 30 сек";
+        playBtn.setAttribute("aria-label", "Прослушать превью");
+        playBtn.addEventListener("click", () => togglePreviewPlayback(tr.preview_url, playBtn));
+        row.appendChild(playBtn);
+      }
+      row.append(dur, st, dlBtn);
       els.colTrackList.appendChild(row);
     });
 
@@ -526,10 +884,141 @@
     els.collectionResult.classList.remove("hidden");
   }
 
+  async function runCollectionBatch(indicesToDownload, isRetry) {
+    const data = state.collectionData;
+    if (!data || state.collectionAbort || !indicesToDownload.length) return;
+
+    const controller = new AbortController();
+    state.collectionAbort = controller;
+    const bitrate = els.colBitrateSelect.value || "320";
+    const total = indicesToDownload.length;
+
+    if (!isRetry) {
+      state.collectionSessionFiles = new Map();
+    }
+    state.collectionFailedIndices = [];
+
+    els.colDownloadZipBtn.disabled = true;
+    els.colDownloadZipBtn.querySelector(".spinner").classList.remove("hidden");
+    els.colDownloadZipBtn.querySelector(".btn-label").textContent = isRetry ? "Повторяем..." : "Скачиваем...";
+    els.colRetryFailedBtn.classList.add("hidden");
+    els.colCancelBtn.classList.remove("hidden");
+    els.colProgressWrap.classList.remove("hidden");
+    els.colProgressFill.style.width = "2%";
+    setStatus(els.colStatus, "");
+
+    const newFailed = [];
+    let doneCount = 0;
+    let nextCursor = 0;
+    const CONCURRENCY = Math.min(2, total);
+
+    async function worker() {
+      while (true) {
+        if (controller.signal.aborted) break;
+        const pos = nextCursor++;
+        if (pos >= total) break;
+
+        const idx = indicesToDownload[pos];
+        const tr = data.tracks[idx];
+        const row = els.colTrackList.querySelector(`.col-track-row[data-index="${idx}"]`);
+        const st = row?.querySelector(".col-track-state");
+        const label = tr.artist ? `${tr.artist} – ${tr.title}` : tr.title;
+
+        els.colProgressText.textContent = `Скачиваем (${doneCount}/${total}): ${label}`;
+        if (row) {
+          row.classList.remove("is-done", "is-err");
+          row.classList.add("is-active");
+          row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+        if (st) {
+          st.className = "col-track-state";
+          st.textContent = "…";
+        }
+
+        try {
+          const { blob, filename } = await fetchSingleTrackMp3(tr, bitrate, controller.signal);
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          state.collectionSessionFiles.set(idx, { name: filename, bytes });
+          if (row) {
+            row.classList.remove("is-active");
+            row.classList.add("is-done");
+          }
+          if (st) {
+            st.className = "col-track-state ok";
+            st.textContent = "✓";
+            st.title = filename;
+          }
+        } catch (err) {
+          if (controller.signal.aborted) {
+            if (row) row.classList.remove("is-active");
+            if (st) st.textContent = "";
+            break;
+          }
+          newFailed.push(idx);
+          if (row) {
+            row.classList.remove("is-active");
+            row.classList.add("is-err");
+          }
+          if (st) {
+            st.className = "col-track-state err";
+            st.textContent = "✕";
+            st.title = err.message || "Не удалось скачать";
+          }
+        }
+
+        doneCount += 1;
+        els.colProgressFill.style.width = `${Math.round((doneCount / total) * 100)}%`;
+        els.colProgressText.textContent = `Готово ${doneCount} из ${total}...`;
+      }
+    }
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+
+    const wasAborted = controller.signal.aborted;
+    state.collectionAbort = null;
+    state.collectionFailedIndices = newFailed.sort((a, b) => a - b);
+    els.colDownloadZipBtn.querySelector(".spinner").classList.add("hidden");
+    els.colCancelBtn.classList.add("hidden");
+    updateCollectionSelectedButton();
+    updateCollectionRetryButton();
+
+    const orderedDownloaded = Array.from(state.collectionSessionFiles.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map((entry) => entry[1]);
+
+    if (orderedDownloaded.length > 0) {
+      els.colProgressText.textContent = `Собираем ZIP-архив (${orderedDownloaded.length} MP3)...`;
+      const zipBlob = buildStoreZip(orderedDownloaded);
+      const zipName = `${sanitizeDisplayFilename(data.title || "playlist")}.zip`;
+      triggerBrowserDownload(zipBlob, zipName);
+      const suffix = state.collectionFailedIndices.length > 0
+        ? ` (не удалось скачать: ${state.collectionFailedIndices.length} — можно повторить)`
+        : "";
+      const prefix = wasAborted ? "Остановлено — сохранено" : "Готово";
+      setStatus(els.colStatus, `${prefix}: ${zipName} — ${pluralTracks(orderedDownloaded.length)}${suffix}`, "ok");
+      els.colProgressText.textContent = `Готово: ${orderedDownloaded.length} MP3`;
+    } else if (wasAborted) {
+      setStatus(els.colStatus, "Выгрузка остановлена.", "");
+    } else {
+      setStatus(els.colStatus, "Не удалось скачать выбранные треки.", "err");
+    }
+  }
+
   function formatSizeMb(mb) {
     if (!mb || !Number.isFinite(mb)) return "MP4";
     if (mb >= 1024) return `~${(mb / 1024).toFixed(1)} GB`;
     return `~${mb} MB`;
+  }
+
+  function cleanupActiveVideoStream() {
+    if (state.activeVideoEventSource) {
+      state.activeVideoEventSource.close();
+      state.activeVideoEventSource = null;
+    }
+    if (state.activeVideoPollTimer) {
+      clearInterval(state.activeVideoPollTimer);
+      state.activeVideoPollTimer = null;
+    }
   }
 
   function updateVideoLimitState() {
@@ -561,13 +1050,24 @@
       return;
     }
 
-    els.downloadMp4Btn.disabled = false;
-    setStatus(els.videoStatus, "");
+    if (!state.activeVideoJobId) {
+      els.downloadMp4Btn.disabled = false;
+      setStatus(els.videoStatus, "");
+    }
   }
 
   function renderVideoResult(data) {
+    cleanupActiveVideoStream();
+    state.activeVideoJobId = null;
     state.videoData = data;
-    state.selectedQuality = data.default_quality || 1080;
+
+    const availHeights = (data.qualities || []).map((q) => q.height);
+    const preferred = loadPrefs().videoQuality;
+    if (preferred && availHeights.includes(Number(preferred))) {
+      state.selectedQuality = Number(preferred);
+    } else {
+      state.selectedQuality = data.default_quality || 1080;
+    }
 
     els.videoThumbImg.src = data.thumbnail
       ? apiUrl(`/api/cover-proxy?url=${encodeURIComponent(data.thumbnail)}`)
@@ -582,18 +1082,32 @@
       els.videoDurationBadge.classList.add("hidden");
     }
 
+    els.videoProgressWrap.classList.add("hidden");
+    els.videoProgressFill.style.width = "0%";
+    els.videoCancelBtn.classList.add("hidden");
+    els.videoRedownloadLink.classList.add("hidden");
+    setButtonLoading(els.downloadMp4Btn, false);
+
     els.qualityGrid.innerHTML = "";
     for (const q of data.qualities || []) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `quality-option${q.height === state.selectedQuality ? " selected" : ""}`;
       btn.dataset.height = String(q.height);
-      btn.innerHTML = `
-        <span class="quality-title">${q.label}</span>
-        <span class="quality-sub">${formatSizeMb(q.est_size_mb)}</span>
-      `;
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "quality-title";
+      titleSpan.textContent = q.label;
+
+      const subSpan = document.createElement("span");
+      subSpan.className = "quality-sub";
+      subSpan.textContent = formatSizeMb(q.est_size_mb);
+
+      btn.append(titleSpan, subSpan);
       btn.addEventListener("click", () => {
+        if (state.activeVideoJobId) return;
         state.selectedQuality = q.height;
+        savePrefs({ videoQuality: q.height });
         els.qualityGrid.querySelectorAll(".quality-option").forEach((el) => {
           el.classList.toggle("selected", el === btn);
         });
@@ -646,7 +1160,17 @@
     setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
   }
 
-  async function checkServerHealth(showModalMsg = false) {
+  function triggerNativeUrlDownload(url, filename) {
+    const a = document.createElement("a");
+    a.href = url;
+    if (filename) a.download = filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  async function checkServerHealth(showModalMsg = false, retryBudget = 2) {
     if (isStaticHostWithoutApi()) {
       els.serverDot.className = "status-dot offline";
       els.serverLabel.textContent = "Указать сервер";
@@ -654,8 +1178,17 @@
       return false;
     }
 
+    const slowTimer = setTimeout(() => {
+      els.serverDot.className = "status-dot waking";
+      els.serverLabel.textContent = "Пробуждаем...";
+    }, 1400);
+
     try {
-      const resp = await fetch(apiUrl("/api/health"), { method: "GET" });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 18000);
+      const resp = await fetch(apiUrl("/api/health"), { method: "GET", signal: controller.signal });
+      clearTimeout(timeoutId);
+      clearTimeout(slowTimer);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       if (data.status === "ok") {
@@ -669,6 +1202,13 @@
       }
       throw new Error("Некорректный ответ");
     } catch {
+      clearTimeout(slowTimer);
+      if (retryBudget > 0 && !showModalMsg) {
+        els.serverDot.className = "status-dot waking";
+        els.serverLabel.textContent = "Пробуждаем...";
+        await new Promise((r) => setTimeout(r, 2800));
+        return checkServerHealth(false, retryBudget - 1);
+      }
       els.serverDot.className = "status-dot offline";
       els.serverLabel.textContent = "Нет связи";
       if (window.location.hostname.endsWith(".github.io")) {
@@ -678,6 +1218,54 @@
         setStatus(els.serverHealthMsg, "Не удалось подключиться к серверу. Проверьте URL и CORS.", "err");
       }
       return false;
+    }
+  }
+
+  async function runInspect() {
+    const url = els.urlInput.value.trim();
+    if (!url) {
+      showError(
+        state.mode === "video"
+          ? "Вставьте ссылку на видео с YouTube."
+          : "Вставьте ссылку или введите название трека."
+      );
+      return;
+    }
+
+    showError("");
+    stopPreviewPlayback();
+    setButtonLoading(els.inspectBtn, true, "Ищем...");
+
+    try {
+      const resp = await fetch(apiUrl("/api/inspect"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url, mode: state.mode }),
+      });
+
+      if (!resp.ok) {
+        throw new Error(await parseErrorResponse(resp));
+      }
+
+      const data = await resp.json();
+      if (state.mode === "video") {
+        renderVideoResult(data);
+        addHistoryItem({ query: data.source_url || url, label: data.title || url, mode: "video" });
+      } else if (data.kind === "collection") {
+        renderCollectionResult(data);
+        addHistoryItem({ query: data.source_url || url, label: data.title || url, mode: "audio" });
+      } else {
+        renderAudioResult(data);
+        const histLabel = data.artist ? `${data.artist} – ${data.title}` : (data.title || url);
+        addHistoryItem({ query: data.source_url || url, label: histLabel, mode: "audio" });
+      }
+    } catch (err) {
+      const msg = err instanceof TypeError
+        ? "Нет связи с сервером. Проверьте, запущен ли бэкенд (кнопка «Сервер» сверху)."
+        : err.message;
+      showError(msg);
+    } finally {
+      setButtonLoading(els.inspectBtn, false);
     }
   }
 
@@ -700,48 +1288,33 @@
     }
   });
 
-  els.inspectForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const url = els.urlInput.value.trim();
-    if (!url) {
-      showError(
-        state.mode === "video"
-          ? "Вставьте ссылку на видео с YouTube."
-          : "Вставьте ссылку или введите название трека."
-      );
-      return;
-    }
-
-    showError("");
-    setButtonLoading(els.inspectBtn, true, "Ищем...");
-
+  els.clearHistoryBtn.addEventListener("click", () => {
     try {
-      const resp = await fetch(apiUrl("/api/inspect"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, mode: state.mode }),
-      });
-
-      if (!resp.ok) {
-        throw new Error(await parseErrorResponse(resp));
-      }
-
-      const data = await resp.json();
-      if (state.mode === "video") {
-        renderVideoResult(data);
-      } else if (data.kind === "collection") {
-        renderCollectionResult(data);
-      } else {
-        renderAudioResult(data);
-      }
-    } catch (err) {
-      const msg = err instanceof TypeError
-        ? "Нет связи с сервером. Проверьте, запущен ли бэкенд (кнопка «Сервер» сверху)."
-        : err.message;
-      showError(msg);
-    } finally {
-      setButtonLoading(els.inspectBtn, false);
+      localStorage.removeItem(STORAGE_HISTORY_KEY);
+    } catch {
+      // ignore
     }
+    renderHistory();
+  });
+
+  els.inspectForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    runInspect();
+  });
+
+  // Search alternatives toggle
+  els.toggleAltsBtn.addEventListener("click", () => {
+    const expanded = els.toggleAltsBtn.getAttribute("aria-expanded") === "true";
+    els.toggleAltsBtn.setAttribute("aria-expanded", String(!expanded));
+    els.altList.classList.toggle("hidden", expanded);
+  });
+
+  // Swap Artist <-> Title button
+  els.swapArtistTitleBtn.addEventListener("click", () => {
+    const a = els.artistInput.value;
+    els.artistInput.value = els.titleInput.value;
+    els.titleInput.value = a;
+    updateTelegramPreview();
   });
 
   // Playlist / Album batch download controls
@@ -758,147 +1331,119 @@
     updateCollectionSelectedButton();
   });
 
+  els.colBitrateSelect.addEventListener("change", () => {
+    const val = els.colBitrateSelect.value;
+    els.bitrateSelect.value = val;
+    savePrefs({ bitrate: val });
+  });
+
   els.colCancelBtn.addEventListener("click", () => {
     if (state.collectionAbort) {
       state.collectionAbort.abort();
     }
   });
 
-  els.colDownloadZipBtn.addEventListener("click", async () => {
-    const data = state.collectionData;
-    if (!data || state.collectionAbort) return;
-
+  els.colDownloadZipBtn.addEventListener("click", () => {
     const checks = Array.from(els.colTrackList.querySelectorAll(".col-track-check"));
     const selectedIndices = checks
       .filter((c) => c.checked)
       .map((c) => Number(c.dataset.index));
-    if (selectedIndices.length === 0) return;
-
-    const controller = new AbortController();
-    state.collectionAbort = controller;
-    const bitrate = els.colBitrateSelect.value || "320";
-    const total = selectedIndices.length;
-
-    els.colDownloadZipBtn.disabled = true;
-    els.colDownloadZipBtn.querySelector(".spinner").classList.remove("hidden");
-    els.colDownloadZipBtn.querySelector(".btn-label").textContent = "Скачиваем...";
-    els.colCancelBtn.classList.remove("hidden");
-    els.colProgressWrap.classList.remove("hidden");
-    els.colProgressFill.style.width = "2%";
-    setStatus(els.colStatus, "");
-
-    const orderedResults = new Array(total);
-    let failedCount = 0;
-    let doneCount = 0;
-    let nextCursor = 0;
-    const CONCURRENCY = Math.min(2, total);
-
-    async function worker() {
-      while (true) {
-        if (controller.signal.aborted) break;
-        const pos = nextCursor++;
-        if (pos >= total) break;
-
-        const idx = selectedIndices[pos];
-        const tr = data.tracks[idx];
-        const row = els.colTrackList.querySelector(`.col-track-row[data-index="${idx}"]`);
-        const st = row?.querySelector(".col-track-state");
-        const label = tr.artist ? `${tr.artist} – ${tr.title}` : tr.title;
-
-        els.colProgressText.textContent = `Скачиваем (${doneCount}/${total}): ${label}`;
-        if (row) {
-          row.classList.remove("is-done", "is-err");
-          row.classList.add("is-active");
-          row.scrollIntoView({ block: "nearest", behavior: "smooth" });
-        }
-        if (st) {
-          st.className = "col-track-state";
-          st.textContent = "…";
-        }
-
-        try {
-          const { blob, filename } = await fetchSingleTrackMp3(tr, bitrate, controller.signal);
-          const bytes = new Uint8Array(await blob.arrayBuffer());
-          orderedResults[pos] = { name: filename, bytes };
-          if (row) {
-            row.classList.remove("is-active");
-            row.classList.add("is-done");
-          }
-          if (st) {
-            st.className = "col-track-state ok";
-            st.textContent = "✓";
-            st.title = filename;
-          }
-        } catch (err) {
-          if (controller.signal.aborted) {
-            if (row) row.classList.remove("is-active");
-            if (st) st.textContent = "";
-            break;
-          }
-          failedCount += 1;
-          if (row) {
-            row.classList.remove("is-active");
-            row.classList.add("is-err");
-          }
-          if (st) {
-            st.className = "col-track-state err";
-            st.textContent = "✕";
-            st.title = err.message || "Не удалось скачать";
-          }
-        }
-
-        doneCount += 1;
-        els.colProgressFill.style.width = `${Math.round((doneCount / total) * 100)}%`;
-        els.colProgressText.textContent = `Готово ${doneCount} из ${total}...`;
-      }
-    }
-
-    await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
-    const downloadedFiles = orderedResults.filter(Boolean);
-
-    const wasAborted = controller.signal.aborted;
-    state.collectionAbort = null;
-    els.colDownloadZipBtn.querySelector(".spinner").classList.add("hidden");
-    els.colCancelBtn.classList.add("hidden");
-    updateCollectionSelectedButton();
-
-    if (downloadedFiles.length > 0) {
-      els.colProgressText.textContent = `Собираем ZIP-архив (${downloadedFiles.length} MP3)...`;
-      const zipBlob = buildStoreZip(downloadedFiles);
-      const zipName = `${sanitizeDisplayFilename(data.title || "playlist")}.zip`;
-      triggerBrowserDownload(zipBlob, zipName);
-      const suffix = failedCount > 0 ? ` (не удалось скачать: ${failedCount})` : "";
-      const prefix = wasAborted ? "Остановлено — сохранено" : "Готово";
-      setStatus(els.colStatus, `${prefix}: ${zipName} — ${pluralTracks(downloadedFiles.length)}${suffix}`, "ok");
-      els.colProgressText.textContent = `Готово: ${downloadedFiles.length} из ${total}`;
-    } else if (wasAborted) {
-      setStatus(els.colStatus, "Выгрузка остановлена.", "");
-    } else {
-      setStatus(els.colStatus, "Не удалось скачать выбранные треки.", "err");
-    }
+    runCollectionBatch(selectedIndices, false);
   });
 
-  // Live Telegram preview updates
-  [els.artistInput, els.titleInput, els.albumInput, els.bitrateSelect].forEach((input) => {
+  els.colRetryFailedBtn.addEventListener("click", () => {
+    if (!state.collectionFailedIndices.length) return;
+    runCollectionBatch([...state.collectionFailedIndices], true);
+  });
+
+  // Live Telegram preview updates + persist bitrate
+  [els.artistInput, els.titleInput, els.albumInput].forEach((input) => {
     input.addEventListener("input", updateTelegramPreview);
     input.addEventListener("change", updateTelegramPreview);
   });
 
-  // Custom cover upload
+  els.bitrateSelect.addEventListener("change", () => {
+    const val = els.bitrateSelect.value;
+    els.colBitrateSelect.value = val;
+    savePrefs({ bitrate: val });
+    updateTelegramPreview();
+  });
+
+  // Telegram cover click: play/pause 30s preview when available, else open cover picker
   const openCoverPicker = () => els.coverFileInput.click();
-  els.coverPickBtn.addEventListener("click", openCoverPicker);
+  els.coverPickBtn.addEventListener("click", () => {
+    if (state.audioData?.preview_url) {
+      togglePreviewPlayback(state.audioData.preview_url, els.coverPickBtn);
+    } else {
+      openCoverPicker();
+    }
+  });
   els.changeCoverBtn.addEventListener("click", openCoverPicker);
   els.resetCoverBtn.addEventListener("click", clearCustomCover);
+
+  // Download cover art
+  els.downloadCoverBtn.addEventListener("click", async () => {
+    const base = sanitizeDisplayFilename(
+      els.artistInput.value.trim()
+        ? `${els.artistInput.value.trim()} – ${els.titleInput.value.trim() || "cover"}`
+        : (els.titleInput.value.trim() || "cover")
+    );
+    if (state.customCoverFile) {
+      const ext = (state.customCoverFile.name.split(".").pop() || "jpg").toLowerCase();
+      triggerBrowserDownload(state.customCoverFile, `${base} cover.${ext}`);
+      return;
+    }
+    if (!state.audioData?.cover_url) return;
+    try {
+      const resp = await fetch(apiUrl(`/api/cover-proxy?url=${encodeURIComponent(state.audioData.cover_url)}`));
+      if (!resp.ok) throw new Error("Обложка недоступна.");
+      const blob = await resp.blob();
+      const ext = blob.type.includes("png") ? "png" : blob.type.includes("webp") ? "webp" : "jpg";
+      triggerBrowserDownload(blob, `${base} cover.${ext}`);
+    } catch (err) {
+      setStatus(els.audioStatus, err.message || "Не удалось скачать обложку.", "err");
+    }
+  });
 
   els.coverFileInput.addEventListener("change", () => {
     const file = els.coverFileInput.files?.[0];
     if (!file) return;
-    if (state.customCoverObjectUrl) URL.revokeObjectURL(state.customCoverObjectUrl);
-    state.customCoverFile = file;
-    state.customCoverObjectUrl = URL.createObjectURL(file);
-    setCoverPreviewSrc(state.customCoverObjectUrl);
-    els.resetCoverBtn.classList.remove("hidden");
-    els.customCoverName.textContent = file.name;
+    applyCustomCoverFile(file);
+  });
+
+  // Drag & Drop cover onto tgStage
+  ["dragenter", "dragover"].forEach((evName) => {
+    els.tgStage.addEventListener(evName, (ev) => {
+      ev.preventDefault();
+      els.tgStage.classList.add("is-dragover");
+    });
+  });
+  ["dragleave", "drop"].forEach((evName) => {
+    els.tgStage.addEventListener(evName, (ev) => {
+      ev.preventDefault();
+      els.tgStage.classList.remove("is-dragover");
+    });
+  });
+  els.tgStage.addEventListener("drop", (ev) => {
+    const file = ev.dataTransfer?.files?.[0];
+    if (file) applyCustomCoverFile(file);
+  });
+
+  // Global Ctrl+V clipboard image paste when audio editor is open
+  document.addEventListener("paste", (ev) => {
+    if (els.audioResult.classList.contains("hidden")) return;
+    const items = ev.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          ev.preventDefault();
+          applyCustomCoverFile(file);
+          return;
+        }
+      }
+    }
   });
 
   els.tgCoverImg.addEventListener("error", () => {
@@ -918,6 +1463,7 @@
       return;
     }
 
+    stopPreviewPlayback();
     setButtonLoading(els.downloadMp3Btn, true, "Готовим MP3...");
     setStatus(els.audioStatus, "Скачиваем аудио, обрезаем обложку в квадрат и записываем ID3v2.3 теги...");
 
@@ -959,15 +1505,109 @@
     }
   });
 
-  // Download MP4
-  els.downloadMp4Btn.addEventListener("click", async () => {
-    if (!state.videoData) return;
+  // MP4 Streaming Job with live progress + native browser file download
+  function handleVideoJobUpdate(job) {
+    if (!job || (state.activeVideoJobId && job.job_id && job.job_id !== state.activeVideoJobId)) return;
 
+    const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+    els.videoProgressFill.style.width = `${Math.max(2, pct)}%`;
+    els.videoProgressText.textContent = job.stage_label
+      ? `${job.stage_label} ${pct > 0 && pct < 100 ? `(${Math.round(pct)}%)` : ""}`.trim()
+      : `Загрузка ${Math.round(pct)}%`;
+
+    const metaParts = [];
+    if (job.total_mb > 0) {
+      metaParts.push(`${job.downloaded_mb} / ${job.total_mb} МБ`);
+    } else if (job.downloaded_mb > 0) {
+      metaParts.push(`${job.downloaded_mb} МБ`);
+    }
+    if (job.speed_mb_s > 0) metaParts.push(`${job.speed_mb_s} МБ/с`);
+    if (job.eta_sec > 0) metaParts.push(`~${job.eta_sec}с`);
+    els.videoProgressMeta.textContent = metaParts.join(" · ");
+
+    if (job.status === "ready") {
+      cleanupActiveVideoStream();
+      state.activeVideoJobId = null;
+      els.videoCancelBtn.classList.add("hidden");
+      setButtonLoading(els.downloadMp4Btn, false);
+      els.videoProgressFill.style.width = "100%";
+
+      const fileUrl = apiUrl(job.download_url);
+      const sizeText = job.file_size_mb ? ` (${job.file_size_mb} МБ)` : "";
+      els.videoRedownloadLink.href = fileUrl;
+      els.videoRedownloadLink.download = job.filename || `video_${state.selectedQuality}p.mp4`;
+      els.videoRedownloadLink.classList.remove("hidden");
+      els.videoProgressText.textContent = `Готово${sizeText}`;
+      els.videoProgressMeta.textContent = "";
+
+      triggerNativeUrlDownload(fileUrl, job.filename);
+      setStatus(els.videoStatus, `Готово: ${job.filename}${sizeText}`, "ok");
+    } else if (job.status === "error") {
+      cleanupActiveVideoStream();
+      state.activeVideoJobId = null;
+      els.videoCancelBtn.classList.add("hidden");
+      setButtonLoading(els.downloadMp4Btn, false);
+      setStatus(els.videoStatus, job.error || "Не удалось скачать MP4.", "err");
+    } else if (job.status === "cancelled") {
+      cleanupActiveVideoStream();
+      state.activeVideoJobId = null;
+      els.videoCancelBtn.classList.add("hidden");
+      els.videoProgressWrap.classList.add("hidden");
+      setButtonLoading(els.downloadMp4Btn, false);
+      setStatus(els.videoStatus, "Скачивание отменено.", "");
+    }
+  }
+
+  function startVideoJobPolling(jobId) {
+    cleanupActiveVideoStream();
+    state.activeVideoPollTimer = setInterval(async () => {
+      if (state.activeVideoJobId !== jobId) {
+        cleanupActiveVideoStream();
+        return;
+      }
+      try {
+        const resp = await fetch(apiUrl(`/api/jobs/mp4/${encodeURIComponent(jobId)}`));
+        if (!resp.ok) {
+          throw new Error(await parseErrorResponse(resp));
+        }
+        handleVideoJobUpdate(await resp.json());
+      } catch (err) {
+        cleanupActiveVideoStream();
+        state.activeVideoJobId = null;
+        els.videoCancelBtn.classList.add("hidden");
+        setButtonLoading(els.downloadMp4Btn, false);
+        setStatus(els.videoStatus, err.message || "Потеряна связь с задачей скачивания.", "err");
+      }
+    }, 900);
+  }
+
+  els.videoCancelBtn.addEventListener("click", async () => {
+    const jobId = state.activeVideoJobId;
+    if (!jobId) return;
+    cleanupActiveVideoStream();
+    state.activeVideoJobId = null;
+    els.videoCancelBtn.classList.add("hidden");
+    els.videoProgressWrap.classList.add("hidden");
+    setButtonLoading(els.downloadMp4Btn, false);
+    setStatus(els.videoStatus, "Скачивание отменено.", "");
+    fetch(apiUrl(`/api/jobs/mp4/${encodeURIComponent(jobId)}`), { method: "DELETE" }).catch(() => {});
+  });
+
+  els.downloadMp4Btn.addEventListener("click", async () => {
+    if (!state.videoData || state.activeVideoJobId) return;
+
+    cleanupActiveVideoStream();
+    els.videoRedownloadLink.classList.add("hidden");
+    els.videoProgressWrap.classList.remove("hidden");
+    els.videoProgressFill.style.width = "3%";
+    els.videoProgressText.textContent = `Запускаем загрузку (${state.selectedQuality}p)...`;
+    els.videoProgressMeta.textContent = "";
+    els.videoCancelBtn.classList.remove("hidden");
     setButtonLoading(els.downloadMp4Btn, true, "Собираем MP4...");
-    setStatus(els.videoStatus, `Скачиваем видео (${state.selectedQuality}p) и склеиваем в MP4 — для 2K/4K это может занять немного времени...`);
+    setStatus(els.videoStatus, "");
 
     try {
-      const resp = await fetch(apiUrl("/api/download/mp4"), {
+      const resp = await fetch(apiUrl("/api/jobs/mp4"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -980,17 +1620,39 @@
         throw new Error(await parseErrorResponse(resp));
       }
 
-      const blob = await resp.blob();
-      const filename = extractFilenameFromHeader(
-        resp.headers.get("Content-Disposition"),
-        `video_${state.selectedQuality}p.mp4`
-      );
-      triggerBrowserDownload(blob, filename);
-      setStatus(els.videoStatus, `Готово: ${filename}`, "ok");
+      const job = await resp.json();
+      state.activeVideoJobId = job.job_id;
+      handleVideoJobUpdate(job);
+
+      if (job.status === "ready" || job.status === "error" || job.status === "cancelled") {
+        return;
+      }
+
+      if (typeof EventSource !== "undefined") {
+        const es = new EventSource(apiUrl(`/api/jobs/mp4/${encodeURIComponent(job.job_id)}/events`));
+        state.activeVideoEventSource = es;
+        es.onmessage = (ev) => {
+          try {
+            handleVideoJobUpdate(JSON.parse(ev.data));
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        es.onerror = () => {
+          if (state.activeVideoJobId === job.job_id) {
+            startVideoJobPolling(job.job_id);
+          }
+        };
+      } else {
+        startVideoJobPolling(job.job_id);
+      }
     } catch (err) {
-      setStatus(els.videoStatus, err.message || "Не удалось скачать MP4.", "err");
-    } finally {
+      cleanupActiveVideoStream();
+      state.activeVideoJobId = null;
+      els.videoCancelBtn.classList.add("hidden");
+      els.videoProgressWrap.classList.add("hidden");
       setButtonLoading(els.downloadMp4Btn, false);
+      setStatus(els.videoStatus, err.message || "Не удалось скачать MP4.", "err");
     }
   });
 
@@ -1017,7 +1679,7 @@
     state.apiBase = "";
     localStorage.removeItem(STORAGE_API_KEY);
     els.apiBaseInput.value = "";
-    await checkServerHealth(true);
+    await checkServerHealth(true, 0);
   });
 
   els.saveApiBaseBtn.addEventListener("click", async () => {
@@ -1028,12 +1690,58 @@
     } else {
       localStorage.removeItem(STORAGE_API_KEY);
     }
-    const ok = await checkServerHealth(true);
+    const ok = await checkServerHealth(true, 0);
     if (ok) {
       setTimeout(closeServerModal, 600);
     }
   });
 
-  // Initial health check
-  checkServerHealth(false);
+  // Parse URL params & Web Share Target (?url=, ?q=, ?text=, ?title=, ?mode=)
+  function handleIncomingShareOrQuery() {
+    const params = new URLSearchParams(window.location.search);
+    const rawUrl = (params.get("url") || "").trim();
+    const rawQ = (params.get("q") || "").trim();
+    const rawText = (params.get("text") || "").trim();
+    const rawTitle = (params.get("title") || "").trim();
+    const rawMode = (params.get("mode") || "").trim().toLowerCase();
+
+    let target = rawUrl || rawQ;
+    if (!target && rawText) {
+      const urlMatch = rawText.match(/https?:\/\/\S+/i);
+      target = urlMatch ? urlMatch[0].replace(/[),.;]+$/, "") : rawText;
+    }
+    if (!target && rawTitle) {
+      target = rawTitle;
+    }
+    if (!target) return;
+
+    if (rawMode === "video") {
+      switchMode("video");
+    } else if (rawMode === "audio") {
+      switchMode("audio");
+    }
+
+    els.urlInput.value = target;
+    updateDetectedBadge();
+    try {
+      window.history.replaceState({}, "", window.location.pathname);
+    } catch {
+      // ignore
+    }
+    runInspect();
+  }
+
+  // Register lightweight PWA Service Worker
+  if ("serviceWorker" in navigator && window.location.protocol !== "file:") {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    });
+  }
+
+  // Initialize UI
+  applySavedPrefs();
+  renderHistory();
+  checkServerHealth(false, 2).then(() => {
+    handleIncomingShareOrQuery();
+  });
 })();

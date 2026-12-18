@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,16 @@ ALLOWED_COVER_HOST_SUFFIXES = (
     "dzcdn.net",
     "deezer.com",
     "bcbits.com",
+)
+
+ALLOWED_PREVIEW_HOST_SUFFIXES = (
+    "dzcdn.net",
+    "deezer.com",
+    "mzstatic.com",
+    "itunes.apple.com",
+    "apple.com",
+    "scdn.co",
+    "spotifycdn.com",
 )
 
 SERVICE_LABELS = {
@@ -70,6 +81,7 @@ VIDEO_QUALITY_TIERS = [
 
 
 MAX_PLAYLIST_TRACKS = max(1, int(os.getenv("MAX_PLAYLIST_TRACKS", "50")))
+_SPOTIFY_TOKEN_CACHE: tuple[float, str, str] | None = None  # (expires_at, creds_key, token)
 
 
 @dataclass
@@ -83,10 +95,15 @@ class TrackMetadata:
     cover_url: str = ""
     source_url: str = ""
     track_id: str = ""
+    preview_url: str = ""
+    alternatives: list[dict[str, Any]] = field(default_factory=list)
     kind: str = "track"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not data.get("alternatives"):
+            data.pop("alternatives", None)
+        return data
 
 
 @dataclass
@@ -104,7 +121,11 @@ class CollectionMetadata:
     kind: str = "collection"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        for tr in data.get("tracks") or []:
+            if not tr.get("alternatives"):
+                tr.pop("alternatives", None)
+        return data
 
 
 def validate_url(raw_url: str) -> str:
@@ -159,6 +180,16 @@ def is_safe_cover_url(url: str) -> bool:
         return False
     host = parsed.hostname.lower()
     return any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_COVER_HOST_SUFFIXES)
+
+
+def is_safe_preview_url(url: str) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_PREVIEW_HOST_SUFFIXES)
 
 
 def clean_track_title(title: str) -> str:
@@ -276,25 +307,38 @@ async def _resolve_redirects(client: httpx.AsyncClient, url: str) -> str:
 
 
 async def _fetch_spotify_api_metadata(client: httpx.AsyncClient, track_id: str) -> TrackMetadata | None:
+    global _SPOTIFY_TOKEN_CACHE
     client_id = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
     client_secret = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
     if not client_id or not client_secret:
         return None
-    auth = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-    tok = await client.post(
-        "https://accounts.spotify.com/api/token",
-        headers={"Authorization": f"Basic {auth}"},
-        data={"grant_type": "client_credentials"},
-    )
-    if tok.status_code != 200:
-        return None
-    access_token = tok.json().get("access_token")
-    if not access_token:
-        return None
+    creds_key = f"{client_id}:{client_secret}"
+    access_token = ""
+    now = time.monotonic()
+    if _SPOTIFY_TOKEN_CACHE and _SPOTIFY_TOKEN_CACHE[1] == creds_key and now < _SPOTIFY_TOKEN_CACHE[0]:
+        access_token = _SPOTIFY_TOKEN_CACHE[2]
+    else:
+        auth = base64.b64encode(creds_key.encode()).decode()
+        tok = await client.post(
+            "https://accounts.spotify.com/api/token",
+            headers={"Authorization": f"Basic {auth}"},
+            data={"grant_type": "client_credentials"},
+        )
+        if tok.status_code != 200:
+            return None
+        tok_data = tok.json()
+        access_token = tok_data.get("access_token") or ""
+        if not access_token:
+            return None
+        expires_in = max(60, int(tok_data.get("expires_in") or 3600) - 60)
+        _SPOTIFY_TOKEN_CACHE = (now + expires_in, creds_key, access_token)
     res = await client.get(
         f"https://api.spotify.com/v1/tracks/{track_id}",
         headers={"Authorization": f"Bearer {access_token}"},
     )
+    if res.status_code == 401:
+        _SPOTIFY_TOKEN_CACHE = None
+        return None
     if res.status_code != 200:
         return None
     data = res.json()
@@ -312,6 +356,7 @@ async def _fetch_spotify_api_metadata(client: httpx.AsyncClient, track_id: str) 
         cover_url=cover_url,
         source_url=f"https://open.spotify.com/track/{track_id}",
         track_id=track_id,
+        preview_url=data.get("preview_url") or "",
     )
 
 
@@ -367,6 +412,7 @@ async def fetch_spotify_metadata(url: str) -> TrackMetadata:
                         best = max(images, key=lambda item: item.get("maxWidth") or item.get("width") or 0)
                         cover_url = best.get("url", "")
                     duration_ms = entity.get("duration")
+                    preview_url = (entity.get("audioPreview") or {}).get("url") or ""
                     if title:
                         return TrackMetadata(
                             service="spotify",
@@ -378,6 +424,7 @@ async def fetch_spotify_metadata(url: str) -> TrackMetadata:
                             cover_url=cover_url,
                             source_url=canonical_url,
                             track_id=track_id,
+                            preview_url=preview_url,
                         )
                 except Exception:
                     pass
@@ -672,6 +719,7 @@ async def fetch_apple_music_metadata(url: str) -> TrackMetadata:
                     cover_url=artwork,
                     source_url=url,
                     track_id=track_id,
+                    preview_url=item.get("previewUrl") or "",
                 )
     raise ValueError("Не удалось получить данные трека из Apple Music.")
 
@@ -703,6 +751,7 @@ async def fetch_deezer_metadata(url: str) -> TrackMetadata:
                     cover_url=cover_url,
                     source_url=f"https://www.deezer.com/track/{track_id}",
                     track_id=track_id,
+                    preview_url=data.get("preview") or "",
                 )
     raise ValueError("Не удалось получить данные трека из Deezer.")
 
@@ -1237,6 +1286,7 @@ async def fetch_deezer_collection(url: str, collection_type: str) -> CollectionM
                         cover_url=t_cover,
                         source_url=f"https://www.deezer.com/track/{tid}" if tid else canonical_url,
                         track_id=tid,
+                        preview_url=item.get("preview") or "",
                     )
                 )
             if tracks:
@@ -1288,6 +1338,7 @@ async def fetch_apple_music_album(url: str) -> CollectionMetadata:
                         cover_url=(item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or col_cover,
                         source_url=item.get("trackViewUrl") or url,
                         track_id=tid,
+                        preview_url=item.get("previewUrl") or "",
                     )
                 )
             if tracks:
@@ -1402,6 +1453,13 @@ def _text_match_score(query: str, artist: str, title: str) -> float:
     return matched / len(q_tokens)
 
 
+def _dedupe_key(artist: str, title: str, duration: int | None) -> str:
+    a = " ".join(_search_tokens(artist))
+    t = " ".join(_search_tokens(title))
+    dur_bucket = str(round(duration / 10)) if duration else ""
+    return f"{a}|{t}|{dur_bucket}"
+
+
 def _search_soundcloud_track_sync(query: str) -> TrackMetadata | None:
     """Search SoundCloud via yt-dlp scsearch5 (fallback for unreleased/indie demos)."""
     opts = {
@@ -1419,134 +1477,194 @@ def _search_soundcloud_track_sync(query: str) -> TrackMetadata | None:
     if not entries:
         return None
 
-    best_entry: dict[str, Any] | None = None
-    best_score = -1.0
+    scored_entries: list[tuple[float, dict[str, Any]]] = []
     for idx, entry in enumerate(entries):
         raw_title = (entry.get("title") or "").strip()
         if not raw_title:
             continue
+        sc_url = entry.get("webpage_url") or entry.get("url") or ""
+        if not sc_url.startswith(("http://", "https://")):
+            continue
         uploader = clean_artist_name(entry.get("uploader") or entry.get("channel") or "")
         score = _text_match_score(query, uploader, raw_title) - idx * 0.01
-        if score > best_score:
-            best_score = score
-            best_entry = entry
+        scored_entries.append((score, entry))
 
-    if not best_entry:
+    if not scored_entries:
         return None
 
-    sc_url = best_entry.get("webpage_url") or best_entry.get("url") or ""
-    if not sc_url.startswith(("http://", "https://")):
-        return None
+    scored_entries.sort(key=lambda item: item[0], reverse=True)
 
-    raw_title = (best_entry.get("title") or "").strip()
-    uploader = clean_artist_name(best_entry.get("uploader") or best_entry.get("channel") or "")
-    artist, title = split_artist_title(raw_title, fallback_artist=uploader)
-    cover = _pick_best_thumbnail(best_entry, "soundcloud")
-    duration = int(best_entry["duration"]) if best_entry.get("duration") else None
+    def _entry_to_meta(entry: dict[str, Any], fetch_full_cover: bool = False) -> TrackMetadata:
+        sc_url = entry.get("webpage_url") or entry.get("url") or ""
+        raw_title = (entry.get("title") or "").strip()
+        uploader = clean_artist_name(entry.get("uploader") or entry.get("channel") or "")
+        artist, title = split_artist_title(raw_title, fallback_artist=uploader)
+        cover = _pick_best_thumbnail(entry, "soundcloud")
+        duration = int(entry["duration"]) if entry.get("duration") else None
 
-    # Flat SoundCloud search sometimes omits artwork; fetch full track metadata once if cover is missing.
-    if not cover:
-        try:
-            full = _extract_ytdlp_audio_sync(sc_url, "soundcloud")
-            full.service_label = "Поиск · SoundCloud"
-            return full
-        except Exception:
-            pass
+        if fetch_full_cover and not cover:
+            try:
+                full = _extract_ytdlp_audio_sync(sc_url, "soundcloud")
+                full.service_label = "Поиск · SoundCloud"
+                return full
+            except Exception:
+                pass
 
-    return TrackMetadata(
-        service="soundcloud",
-        service_label="Поиск · SoundCloud",
-        title=title or raw_title or query,
-        artist=artist,
-        album="",
-        duration=duration,
-        cover_url=cover,
-        source_url=sc_url,
-        track_id=str(best_entry.get("id") or ""),
-    )
+        return TrackMetadata(
+            service="soundcloud",
+            service_label="Поиск · SoundCloud",
+            title=title or raw_title or query,
+            artist=artist,
+            album="",
+            duration=duration,
+            cover_url=cover,
+            source_url=sc_url,
+            track_id=str(entry.get("id") or ""),
+        )
+
+    best = _entry_to_meta(scored_entries[0][1], fetch_full_cover=True)
+    extras = [_entry_to_meta(entry, fetch_full_cover=False).to_dict() for _, entry in scored_entries[1:4]]
+    if extras:
+        best.alternatives = extras
+    return best
 
 
 async def search_track_by_text(query: str) -> TrackMetadata:
-    """Search track metadata & cover by plain text ('Artist - Title'): Deezer -> Apple Music -> SoundCloud."""
+    """Search track metadata, covers & 30s previews by text: Deezer + Apple Music in parallel -> SoundCloud fallback."""
     q = query.strip()[:200]
     if len(q) < 2:
         raise ValueError("Введите ссылку или название трека (например, «Исполнитель – Название»).")
 
-    best_fallback: tuple[float, TrackMetadata] | None = None
-
-    def _consider(candidate: TrackMetadata) -> TrackMetadata | None:
-        nonlocal best_fallback
-        score = _text_match_score(q, candidate.artist, candidate.title)
-        if score >= 0.75:
-            return candidate
-        if best_fallback is None or score > best_fallback[0]:
-            best_fallback = (score, candidate)
-        return None
-
-    async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": BROWSER_UA}) as client:
-        # 1. Deezer public search (large international + RU catalog, high-res covers, zero auth).
+    async def _fetch_deezer(client: httpx.AsyncClient) -> list[TrackMetadata]:
+        out: list[TrackMetadata] = []
         try:
-            resp = await client.get("https://api.deezer.com/search", params={"q": q, "limit": 3})
+            resp = await client.get("https://api.deezer.com/search", params={"q": q, "limit": 6})
             if resp.status_code == 200:
                 for item in resp.json().get("data") or []:
                     tid = str(item.get("id") or "")
                     album = item.get("album") or {}
                     cover = album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or ""
-                    cand = TrackMetadata(
-                        service="deezer",
-                        service_label="Поиск · Deezer",
-                        title=(item.get("title") or "").strip() or q,
-                        artist=((item.get("artist") or {}).get("name") or "").strip(),
-                        album=(album.get("title") or "").strip(),
-                        duration=item.get("duration"),
-                        cover_url=cover,
-                        source_url=f"https://www.deezer.com/track/{tid}" if tid else "https://www.deezer.com/",
-                        track_id=tid,
+                    out.append(
+                        TrackMetadata(
+                            service="deezer",
+                            service_label="Поиск · Deezer",
+                            title=(item.get("title") or "").strip() or q,
+                            artist=((item.get("artist") or {}).get("name") or "").strip(),
+                            album=(album.get("title") or "").strip(),
+                            duration=item.get("duration"),
+                            cover_url=cover,
+                            source_url=f"https://www.deezer.com/track/{tid}" if tid else "https://www.deezer.com/",
+                            track_id=tid,
+                            preview_url=(item.get("preview") or "").strip(),
+                        )
                     )
-                    exact = _consider(cand)
-                    if exact is not None:
-                        return exact
         except Exception:
             pass
+        return out
 
-        # 2. iTunes / Apple Music public search fallback.
+    async def _fetch_itunes(client: httpx.AsyncClient) -> list[TrackMetadata]:
+        out: list[TrackMetadata] = []
         try:
             resp = await client.get(
                 "https://itunes.apple.com/search",
-                params={"term": q, "entity": "song", "limit": 3, "country": "ru"},
+                params={"term": q, "entity": "song", "limit": 5, "country": "ru"},
             )
             if resp.status_code == 200:
                 for item in resp.json().get("results") or []:
                     dur_ms = item.get("trackTimeMillis")
                     artwork = (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
-                    cand = TrackMetadata(
-                        service="apple_music",
-                        service_label="Поиск · Apple Music",
-                        title=(item.get("trackName") or "").strip() or q,
-                        artist=(item.get("artistName") or "").strip(),
-                        album=(item.get("collectionName") or "").strip(),
-                        duration=round(dur_ms / 1000) if dur_ms else None,
-                        cover_url=artwork,
-                        source_url=item.get("trackViewUrl") or "https://music.apple.com/",
-                        track_id=str(item.get("trackId") or ""),
+                    out.append(
+                        TrackMetadata(
+                            service="apple_music",
+                            service_label="Поиск · Apple Music",
+                            title=(item.get("trackName") or "").strip() or q,
+                            artist=(item.get("artistName") or "").strip(),
+                            album=(item.get("collectionName") or "").strip(),
+                            duration=round(dur_ms / 1000) if dur_ms else None,
+                            cover_url=artwork,
+                            source_url=item.get("trackViewUrl") or "https://music.apple.com/",
+                            track_id=str(item.get("trackId") or ""),
+                            preview_url=(item.get("previewUrl") or "").strip(),
+                        )
                     )
-                    exact = _consider(cand)
-                    if exact is not None:
-                        return exact
         except Exception:
             pass
+        return out
+
+    async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": BROWSER_UA}) as client:
+        dz_items, am_items = await asyncio.gather(_fetch_deezer(client), _fetch_itunes(client))
+
+    all_candidates: list[tuple[float, int, TrackMetadata]] = []
+    source_rank = {"deezer": 2, "apple_music": 1, "soundcloud": 0}
+
+    for idx, cand in enumerate(dz_items):
+        score = _text_match_score(q, cand.artist, cand.title)
+        all_candidates.append((score, source_rank["deezer"] * 100 - idx, cand))
+
+    for idx, cand in enumerate(am_items):
+        score = _text_match_score(q, cand.artist, cand.title)
+        all_candidates.append((score, source_rank["apple_music"] * 100 - idx, cand))
+
+    best_catalog_score = max((c[0] for c in all_candidates), default=-1.0)
 
     # 3. SoundCloud fallback (for unreleased demos / underground tracks missing from official catalogs).
-    sc_meta = await asyncio.to_thread(_search_soundcloud_track_sync, q)
-    if sc_meta is not None:
-        sc_score = _text_match_score(q, sc_meta.artist, sc_meta.title)
-        if best_fallback is None or sc_score >= best_fallback[0]:
-            return sc_meta
+    if best_catalog_score < 0.75:
+        sc_meta = await asyncio.to_thread(_search_soundcloud_track_sync, q)
+        if sc_meta is not None:
+            sc_extras = list(sc_meta.alternatives or [])
+            sc_meta.alternatives = []
+            sc_score = _text_match_score(q, sc_meta.artist, sc_meta.title)
+            # Prefer SoundCloud on tie when official catalogs had no strong match (<0.75).
+            all_candidates.append((sc_score, 300, sc_meta))
+            for idx, extra in enumerate(sc_extras):
+                em = TrackMetadata(
+                    service=extra.get("service") or "soundcloud",
+                    service_label=extra.get("service_label") or "Поиск · SoundCloud",
+                    title=extra.get("title") or "",
+                    artist=extra.get("artist") or "",
+                    album=extra.get("album") or "",
+                    duration=extra.get("duration"),
+                    cover_url=extra.get("cover_url") or "",
+                    source_url=extra.get("source_url") or "",
+                    track_id=extra.get("track_id") or "",
+                    preview_url=extra.get("preview_url") or "",
+                )
+                if em.title and em.source_url:
+                    e_score = _text_match_score(q, em.artist, em.title)
+                    all_candidates.append((e_score, 250 - idx, em))
 
-    if best_fallback is not None:
-        return best_fallback[1]
+    if not all_candidates:
+        raise ValueError(f"По запросу «{q}» трек не найден. Попробуйте уточнить исполнителя и название.")
 
-    raise ValueError(f"По запросу «{q}» трек не найден. Попробуйте уточнить исполнителя и название.")
+    # Rank by relevance score, then preview availability, then source priority.
+    all_candidates.sort(
+        key=lambda item: (
+            round(item[0], 3),
+            1 if item[2].preview_url else 0,
+            1 if item[2].cover_url else 0,
+            item[1],
+        ),
+        reverse=True,
+    )
+
+    deduped: list[TrackMetadata] = []
+    seen_keys: set[str] = set()
+    seen_urls: set[str] = set()
+    for _, _, cand in all_candidates:
+        key = _dedupe_key(cand.artist, cand.title, cand.duration)
+        if key in seen_keys or (cand.source_url and cand.source_url in seen_urls):
+            continue
+        seen_keys.add(key)
+        if cand.source_url:
+            seen_urls.add(cand.source_url)
+        deduped.append(cand)
+        if len(deduped) >= 6:
+            break
+
+    best = deduped[0]
+    if len(deduped) > 1:
+        best.alternatives = [item.to_dict() for item in deduped[1:]]
+    return best
 
 
 async def inspect_audio_url(raw_url: str) -> TrackMetadata | CollectionMetadata:

@@ -4,11 +4,14 @@ import asyncio
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +64,12 @@ MAX_AUDIO_SIZE_MB = int(os.getenv("MAX_AUDIO_SIZE_MB", "150"))
 MAX_VIDEO_DURATION_SEC = int(os.getenv("MAX_VIDEO_DURATION_SEC", "7200"))  # 2 hours
 MAX_VIDEO_SIZE_MB = int(os.getenv("MAX_VIDEO_SIZE_MB", "1500"))  # 1.5 GB
 MAX_CONCURRENT_DOWNLOADS = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2")))
+FFMPEG_TIMEOUT_SEC = max(30, int(os.getenv("FFMPEG_TIMEOUT_SEC", "180")))
+AUDIO_DOWNLOAD_TIMEOUT_SEC = max(60, int(os.getenv("AUDIO_DOWNLOAD_TIMEOUT_SEC", "240")))
+VIDEO_DOWNLOAD_TIMEOUT_SEC = max(120, int(os.getenv("VIDEO_DOWNLOAD_TIMEOUT_SEC", "1200")))
+MP4_JOB_TTL_SEC = max(60, int(os.getenv("MP4_JOB_TTL_SEC", "600")))
 _DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+_PREFETCH_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def _format_limit_duration(sec: int) -> str:
@@ -108,10 +116,11 @@ _STREAM_CACHE_MAX = 32
 _AUDIO_STREAM_CACHE: dict[str, tuple[float, str, dict[str, str]]] = {}
 _PREFETCH_DIR = Path(tempfile.gettempdir()) / "mp3grab_prefetch"
 _PREFETCH_FILE_TTL_SEC = 300.0
-_PREFETCH_FILE_MAX = 4
+_PREFETCH_FILE_MAX = 6
+_PREFETCH_MAX_ACTIVE = 3
 # source_url -> (expires_at, mp3_path, bitrate_or_0_if_native_mp3, origin)
 _PREFETCHED_FILES: dict[str, tuple[float, Path, int, str]] = {}
-_ACTIVE_PREFETCH: tuple[str, asyncio.Task[None]] | None = None
+_ACTIVE_PREFETCHES: dict[str, asyncio.Task[None]] = {}
 
 
 def _yt_dlp_common_opts(yt_clients: list[str] | None = None) -> dict[str, Any]:
@@ -469,26 +478,31 @@ def _is_native_mp3_bytes(path: Path) -> bool:
 
 
 def _encode_to_mp3_sync(raw_path: Path, mp3_path: Path, bitrate: int) -> None:
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            str(raw_path),
-            "-vn",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            f"{bitrate}k",
-            "-compression_level",
-            "9",
-            str(mp3_path),
-        ],
-        check=True,
-        capture_output=True,
-    )
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(raw_path),
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{bitrate}k",
+                "-compression_level",
+                "9",
+                str(mp3_path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired as exc:
+        mp3_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Превышено время конвертации MP3 ({FFMPEG_TIMEOUT_SEC} сек).") from exc
 
 
 async def _download_stream_to_mp3(
@@ -594,10 +608,11 @@ async def _resolve_matched_url_parallel(
 
 
 def _same_loop_active_task(source_url: str) -> asyncio.Task[None] | None:
-    if _ACTIVE_PREFETCH is None or _ACTIVE_PREFETCH[0] != source_url:
+    task = _ACTIVE_PREFETCHES.get(source_url)
+    if task is None:
         return None
-    task = _ACTIVE_PREFETCH[1]
     if task.done():
+        _ACTIVE_PREFETCHES.pop(source_url, None)
         return None
     try:
         if task.get_loop() is not asyncio.get_running_loop():
@@ -614,60 +629,83 @@ def schedule_audio_prefetch(
     title: str = "",
     duration: int | None = None,
 ) -> None:
-    """Prefetch stream URL + ready 320kbps MP3 in background while the user reviews track tags."""
-    global _ACTIVE_PREFETCH
+    """Prefetch ready 320kbps MP3 in background while the user reviews track tags (bounded concurrent pool)."""
     if not source_url or _get_prefetched_file(source_url, 320):
         return
-    if _ACTIVE_PREFETCH is not None:
-        prev_url, prev_task = _ACTIVE_PREFETCH
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    # Clean up finished or stale-loop tasks
+    for url_key in list(_ACTIVE_PREFETCHES.keys()):
+        t = _ACTIVE_PREFETCHES[url_key]
+        if t.done():
+            _ACTIVE_PREFETCHES.pop(url_key, None)
+
+    existing = _ACTIVE_PREFETCHES.get(source_url)
+    if existing is not None:
         try:
-            same_loop = prev_task.get_loop() is asyncio.get_running_loop()
+            if existing.get_loop() is loop and not existing.done():
+                return
         except RuntimeError:
-            same_loop = False
-        if same_loop and prev_url == source_url and not prev_task.done():
-            return
-        if same_loop and not prev_task.done():
-            prev_task.cancel()
+            pass
+
+    # Cap active prefetch tasks; only evict the oldest task when the pool is full.
+    same_loop_keys = [
+        k for k, t in _ACTIVE_PREFETCHES.items() if not t.done() and t.get_loop() is loop
+    ]
+    while len(same_loop_keys) >= _PREFETCH_MAX_ACTIVE:
+        oldest = same_loop_keys.pop(0)
+        old_task = _ACTIVE_PREFETCHES.pop(oldest, None)
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
 
     async def _run() -> None:
         work_dir: Path | None = None
         try:
-            target_url = source_url
-            origin = f"{service or 'audio'}_prefetched"
-            if service in ("spotify", "yandex", "apple_music", "deezer", "soundcloud_drm"):
-                matched = await _resolve_matched_url_parallel(
-                    source_url,
-                    artist,
-                    title,
-                    duration,
-                    skip_soundcloud=(service == "soundcloud_drm"),
-                )
-                if not matched:
-                    return
-                target_url, base_origin = matched[0]
-                origin = f"{base_origin}_prefetched"
+            async with _PREFETCH_SEMAPHORE:
+                target_url = source_url
+                origin = f"{service or 'audio'}_prefetched"
+                if service in ("spotify", "yandex", "apple_music", "deezer", "soundcloud_drm"):
+                    matched = await _resolve_matched_url_parallel(
+                        source_url,
+                        artist,
+                        title,
+                        duration,
+                        skip_soundcloud=(service == "soundcloud_drm"),
+                    )
+                    if not matched:
+                        return
+                    target_url, base_origin = matched[0]
+                    origin = f"{base_origin}_prefetched"
 
-            _PREFETCH_DIR.mkdir(parents=True, exist_ok=True)
-            work_dir = Path(tempfile.mkdtemp(prefix="pf_", dir=_PREFETCH_DIR))
-            try:
-                ready_mp3 = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, target_url, work_dir, 320)
-            except ValueError as limit_err:
-                _store_cached_stream(source_url, "__REJECTED__", {"reason": str(limit_err)})
-                return
-            digest = hashlib.sha256(source_url.encode()).hexdigest()[:16]
-            final_path = _PREFETCH_DIR / f"{digest}.mp3"
-            ready_mp3.replace(final_path)
-            is_native_sc = "soundcloud.com" in target_url.lower()
-            _store_prefetched_file(source_url, final_path, 0 if is_native_sc else 320, origin)
+                _PREFETCH_DIR.mkdir(parents=True, exist_ok=True)
+                work_dir = Path(tempfile.mkdtemp(prefix="pf_", dir=_PREFETCH_DIR))
+                try:
+                    ready_mp3 = await asyncio.wait_for(
+                        asyncio.to_thread(_download_mp3_via_ytdlp_sync, target_url, work_dir, 320),
+                        timeout=AUDIO_DOWNLOAD_TIMEOUT_SEC,
+                    )
+                except ValueError as limit_err:
+                    _store_cached_stream(source_url, "__REJECTED__", {"reason": str(limit_err)})
+                    return
+                digest = hashlib.sha256(source_url.encode()).hexdigest()[:16]
+                final_path = _PREFETCH_DIR / f"{digest}.mp3"
+                ready_mp3.replace(final_path)
+                is_native_sc = "soundcloud.com" in target_url.lower()
+                _store_prefetched_file(source_url, final_path, 0 if is_native_sc else 320, origin)
         except asyncio.CancelledError:
             raise
         except Exception:
             pass
         finally:
+            if _ACTIVE_PREFETCHES.get(source_url) is asyncio.current_task():
+                _ACTIVE_PREFETCHES.pop(source_url, None)
             if work_dir is not None:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
-    _ACTIVE_PREFETCH = (source_url, asyncio.create_task(_run()))
+    _ACTIVE_PREFETCHES[source_url] = asyncio.create_task(_run())
 
 
 async def _await_or_get_prefetched_file(source_url: str, bitrate: int) -> tuple[Path, str] | None:
@@ -774,6 +812,17 @@ async def download_tagged_mp3(
             mp3_path = tmp_dir / "track.mp3"
             audio_origin = resolved_service
 
+            async def _ytdlp_audio_with_timeout(target_url: str) -> Path:
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.to_thread(_download_mp3_via_ytdlp_sync, target_url, tmp_dir, bitrate),
+                        timeout=AUDIO_DOWNLOAD_TIMEOUT_SEC,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise RuntimeError(
+                        f"Превышено время загрузки аудио ({AUDIO_DOWNLOAD_TIMEOUT_SEC} сек)."
+                    ) from exc
+
             async def _download_via_odesli_or_search(skip_soundcloud: bool = False) -> tuple[Path, str]:
                 matched_list = await _resolve_matched_url_parallel(
                     clean_url, artist, title, duration, skip_soundcloud=skip_soundcloud
@@ -783,7 +832,7 @@ async def download_tagged_mp3(
 
                 for matched_url, origin_label in matched_list:
                     try:
-                        out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, matched_url, tmp_dir, bitrate)
+                        out = await _ytdlp_audio_with_timeout(matched_url)
                         return out, origin_label
                     except ValueError:
                         raise
@@ -794,7 +843,7 @@ async def download_tagged_mp3(
                 if not used_yt_search and (artist or title):
                     try:
                         yt_url = await asyncio.to_thread(_find_best_youtube_audio_url_sync, artist, title, duration)
-                        out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, yt_url, tmp_dir, bitrate)
+                        out = await _ytdlp_audio_with_timeout(yt_url)
                         return out, "youtube_match"
                     except ValueError:
                         raise
@@ -804,7 +853,7 @@ async def download_tagged_mp3(
                 if not skip_soundcloud and (artist or title):
                     try:
                         sc_url = await asyncio.to_thread(_find_best_soundcloud_audio_url_sync, artist, title, duration)
-                        out = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, sc_url, tmp_dir, bitrate)
+                        out = await _ytdlp_audio_with_timeout(sc_url)
                         return out, "soundcloud_match"
                     except ValueError:
                         raise
@@ -843,7 +892,7 @@ async def download_tagged_mp3(
                     audio_origin = f"{resolved_service}_cached"
                 else:
                     try:
-                        mp3_path = await asyncio.to_thread(_download_mp3_via_ytdlp_sync, clean_url, tmp_dir, bitrate)
+                        mp3_path = await _ytdlp_audio_with_timeout(clean_url)
                     except ValueError:
                         raise
                     except Exception as exc:
@@ -899,7 +948,17 @@ TIER_MAX_LONG = {
 }
 
 
-def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[Path, str]:
+class _JobCancelledError(Exception):
+    pass
+
+
+def _download_youtube_mp4_sync(
+    url: str,
+    quality: int,
+    tmp_dir: Path,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[Path, str]:
     out_tmpl = str(tmp_dir / "video.%(ext)s")
     max_long = TIER_MAX_LONG.get(quality, 1920)
     # Landscape/ultrawide: width<=max_long & height<=quality; portrait Shorts: width<=quality & height<=max_long.
@@ -925,8 +984,73 @@ def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[P
             f"bestvideo{land}+bestaudio/bestvideo{port}+bestaudio/best[height<={quality}]/best"
         )
 
+    stream_state = {"seen_files": [], "last_pct": 0.0}
+
+    def _progress_hook(d: dict[str, Any]) -> None:
+        if cancel_check and cancel_check():
+            raise _JobCancelledError("Скачивание отменено.")
+        if not progress_cb:
+            return
+        status = d.get("status")
+        fname = str(d.get("filename") or "")
+        if fname and fname not in stream_state["seen_files"]:
+            stream_state["seen_files"].append(fname)
+        stream_idx = max(0, len(stream_state["seen_files"]) - 1)
+
+        if status == "downloading":
+            dl = int(d.get("downloaded_bytes") or 0)
+            total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            frac = min(1.0, dl / total) if total > 0 else 0.0
+            if stream_idx == 0:
+                pct = frac * 84.0
+                stage = "Скачиваем видеопоток..."
+            else:
+                pct = 84.0 + frac * 11.0
+                stage = "Скачиваем аудиопоток..."
+            pct = max(stream_state["last_pct"], min(95.0, pct))
+            stream_state["last_pct"] = pct
+            progress_cb(
+                {
+                    "status": "downloading",
+                    "percent": round(pct, 1),
+                    "downloaded_bytes": dl,
+                    "total_bytes": total,
+                    "speed_bytes_s": float(d.get("speed") or 0.0),
+                    "eta_sec": int(d["eta"]) if d.get("eta") is not None else None,
+                    "stage_label": stage,
+                }
+            )
+        elif status == "finished":
+            pct = max(stream_state["last_pct"], 84.0 if stream_idx == 0 else 95.0)
+            stream_state["last_pct"] = pct
+            progress_cb(
+                {
+                    "status": "downloading" if stream_idx == 0 else "merging",
+                    "percent": round(pct, 1),
+                    "stage_label": "Видео загружено, скачиваем аудио..." if stream_idx == 0 else "Склеиваем видео и аудио в MP4...",
+                }
+            )
+
+    def _postprocessor_hook(d: dict[str, Any]) -> None:
+        if cancel_check and cancel_check():
+            raise _JobCancelledError("Скачивание отменено.")
+        if not progress_cb:
+            return
+        if d.get("status") in ("started", "processing"):
+            pct = max(stream_state["last_pct"], 96.0)
+            stream_state["last_pct"] = pct
+            progress_cb(
+                {
+                    "status": "merging",
+                    "percent": round(pct, 1),
+                    "speed_bytes_s": 0.0,
+                    "eta_sec": None,
+                    "stage_label": "Склеиваем видео и аудио в MP4...",
+                }
+            )
+
     def _run(clients: list[str] | None) -> tuple[Path, str]:
-        opts = {
+        opts: dict[str, Any] = {
             **_yt_dlp_common_opts(clients),
             "format": fmt,
             "outtmpl": out_tmpl,
@@ -937,6 +1061,9 @@ def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[P
                 "merger": ["-movflags", "+faststart"],
             },
         }
+        if progress_cb or cancel_check:
+            opts["progress_hooks"] = [_progress_hook]
+            opts["postprocessor_hooks"] = [_postprocessor_hook]
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
             title = (info or {}).get("title") or "YouTube Video"
@@ -951,9 +1078,11 @@ def _download_youtube_mp4_sync(url: str, quality: int, tmp_dir: Path) -> tuple[P
 
     try:
         return _run(["tv_samsung"])
-    except ValueError:
+    except (ValueError, _JobCancelledError):
         raise
     except Exception:
+        if cancel_check and cancel_check():
+            raise _JobCancelledError("Скачивание отменено.")
         if not resolve_yt_cookies_file():
             raise
         return _run(["tv_downgraded", "web"])
@@ -970,9 +1099,15 @@ async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Pat
     async with _DOWNLOAD_SEMAPHORE:
         tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_video_"))
         try:
-            mp4_path, title = await asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir)
+            mp4_path, title = await asyncio.wait_for(
+                asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir),
+                timeout=VIDEO_DOWNLOAD_TIMEOUT_SEC,
+            )
             filename = build_video_filename(title, q, "mp4")
             return tmp_dir, mp4_path, filename
+        except asyncio.TimeoutError as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise RuntimeError("Превышено время загрузки видео. Попробуйте качество пониже.") from exc
         except ValueError:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
@@ -984,3 +1119,234 @@ async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Pat
                     "Добавьте файл cookies.txt в Render → Environment → Secret Files."
                 ) from exc
             raise
+
+
+@dataclass
+class Mp4Job:
+    job_id: str
+    url: str
+    quality: int
+    status: str = "queued"  # queued | downloading | merging | ready | error | cancelled
+    percent: float = 0.0
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_bytes_s: float = 0.0
+    eta_sec: int | None = None
+    stage_label: str = "В очереди..."
+    filename: str = ""
+    file_size_bytes: int = 0
+    error: str = ""
+    tmp_dir: Path | None = None
+    file_path: Path | None = None
+    created_at: float = field(default_factory=time.monotonic)
+    updated_at: float = field(default_factory=time.monotonic)
+    expires_at: float = 0.0
+    cancel_requested: bool = False
+    task: asyncio.Task[None] | None = None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "quality": self.quality,
+            "percent": round(self.percent, 1),
+            "downloaded_mb": round(self.downloaded_bytes / (1024 * 1024), 1) if self.downloaded_bytes else 0.0,
+            "total_mb": round(self.total_bytes / (1024 * 1024), 1) if self.total_bytes else 0.0,
+            "speed_mb_s": round(self.speed_bytes_s / (1024 * 1024), 2) if self.speed_bytes_s else 0.0,
+            "eta_sec": self.eta_sec,
+            "stage_label": self.stage_label,
+            "filename": self.filename,
+            "file_size_mb": round(self.file_size_bytes / (1024 * 1024), 1) if self.file_size_bytes else 0.0,
+            "download_url": f"/api/jobs/mp4/{self.job_id}/file" if self.status == "ready" else "",
+            "error": self.error,
+        }
+
+
+_MP4_JOBS: dict[str, Mp4Job] = {}
+_MAX_MP4_JOBS = 12
+
+
+def _cleanup_job_files(job: Mp4Job) -> None:
+    if job.tmp_dir is not None:
+        shutil.rmtree(job.tmp_dir, ignore_errors=True)
+        job.tmp_dir = None
+        job.file_path = None
+
+
+def prune_mp4_jobs() -> int:
+    now = time.monotonic()
+    removed = 0
+    for jid in list(_MP4_JOBS.keys()):
+        job = _MP4_JOBS[jid]
+        if job.status in ("ready", "error", "cancelled") and job.expires_at and now >= job.expires_at:
+            _cleanup_job_files(job)
+            _MP4_JOBS.pop(jid, None)
+            removed += 1
+    while len(_MP4_JOBS) >= _MAX_MP4_JOBS:
+        finished = [j for j in _MP4_JOBS.values() if j.status in ("ready", "error", "cancelled")]
+        if not finished:
+            break
+        oldest = min(finished, key=lambda j: j.created_at)
+        _cleanup_job_files(oldest)
+        _MP4_JOBS.pop(oldest.job_id, None)
+        removed += 1
+    return removed
+
+
+async def _run_mp4_job(job: Mp4Job) -> None:
+    tmp_dir: Path | None = None
+    try:
+        async with _DOWNLOAD_SEMAPHORE:
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.stage_label = "Отменено."
+                job.expires_at = time.monotonic() + 60.0
+                return
+            tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_mp4job_"))
+            job.tmp_dir = tmp_dir
+            job.status = "downloading"
+            job.stage_label = f"Подготовка видео ({job.quality}p)..."
+            job.updated_at = time.monotonic()
+
+            def _on_progress(update: dict[str, Any]) -> None:
+                for key in (
+                    "status",
+                    "percent",
+                    "downloaded_bytes",
+                    "total_bytes",
+                    "speed_bytes_s",
+                    "eta_sec",
+                    "stage_label",
+                ):
+                    if key in update:
+                        setattr(job, key, update[key])
+                job.updated_at = time.monotonic()
+
+            mp4_path, title = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _download_youtube_mp4_sync,
+                    job.url,
+                    job.quality,
+                    tmp_dir,
+                    _on_progress,
+                    lambda: job.cancel_requested,
+                ),
+                timeout=VIDEO_DOWNLOAD_TIMEOUT_SEC,
+            )
+
+            if job.cancel_requested:
+                raise _JobCancelledError("Скачивание отменено.")
+
+            job.filename = build_video_filename(title, job.quality, "mp4")
+            job.file_path = mp4_path
+            job.file_size_bytes = mp4_path.stat().st_size if mp4_path.exists() else 0
+            job.percent = 100.0
+            job.status = "ready"
+            job.stage_label = "Готово к скачиванию"
+            job.speed_bytes_s = 0.0
+            job.eta_sec = 0
+            job.updated_at = time.monotonic()
+            job.expires_at = time.monotonic() + MP4_JOB_TTL_SEC
+    except (_JobCancelledError, asyncio.CancelledError):
+        _cleanup_job_files(job)
+        job.status = "cancelled"
+        job.stage_label = "Скачивание отменено."
+        job.updated_at = time.monotonic()
+        job.expires_at = time.monotonic() + 60.0
+    except asyncio.TimeoutError:
+        _cleanup_job_files(job)
+        job.status = "error"
+        job.error = "Превышено время загрузки видео. Попробуйте качество пониже."
+        job.stage_label = "Ошибка"
+        job.updated_at = time.monotonic()
+        job.expires_at = time.monotonic() + 120.0
+    except ValueError as exc:
+        _cleanup_job_files(job)
+        job.status = "error"
+        job.error = str(exc)
+        job.stage_label = "Ошибка"
+        job.updated_at = time.monotonic()
+        job.expires_at = time.monotonic() + 120.0
+    except Exception as exc:
+        _cleanup_job_files(job)
+        job.status = "error"
+        if _is_youtube_auth_error(exc):
+            job.error = (
+                "YouTube запросил авторизацию с IP сервера. "
+                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+            )
+        else:
+            job.error = f"Ошибка скачивания MP4: {exc}"
+        job.stage_label = "Ошибка"
+        job.updated_at = time.monotonic()
+        job.expires_at = time.monotonic() + 120.0
+
+
+def start_mp4_job(url: str, quality: int = 1080) -> Mp4Job:
+    clean_url = validate_url(url)
+    service = detect_service(clean_url)
+    if service not in ("youtube", "youtube_music"):
+        raise ValueError("Для скачивания MP4 нужна ссылка на YouTube.")
+    q = quality if quality in VALID_VIDEO_QUALITIES else 1080
+    prune_mp4_jobs()
+
+    job_id = secrets.token_urlsafe(16)
+    job = Mp4Job(job_id=job_id, url=clean_url, quality=q)
+    _MP4_JOBS[job_id] = job
+    job.task = asyncio.create_task(_run_mp4_job(job))
+    return job
+
+
+def get_mp4_job(job_id: str) -> Mp4Job | None:
+    prune_mp4_jobs()
+    return _MP4_JOBS.get(job_id)
+
+
+def cancel_mp4_job(job_id: str) -> bool:
+    job = _MP4_JOBS.get(job_id)
+    if not job:
+        return False
+    job.cancel_requested = True
+    if job.status in ("queued", "downloading", "merging"):
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
+        job.status = "cancelled"
+        job.stage_label = "Скачивание отменено."
+        job.expires_at = time.monotonic() + 60.0
+    _cleanup_job_files(job)
+    return True
+
+
+def cleanup_stale_temp_dirs(max_age_sec: float = 1800.0) -> int:
+    """Remove orphaned mp3grab_* temp directories and prune expired prefetch/job files."""
+    removed = 0
+    _prune_prefetched_files()
+    prune_mp4_jobs()
+    tmp_root = Path(tempfile.gettempdir())
+    now = time.time()
+    active_job_dirs = {j.tmp_dir for j in _MP4_JOBS.values() if j.tmp_dir is not None}
+    for prefix in ("mp3grab_audio_", "mp3grab_video_", "mp3grab_mp4job_"):
+        for path in tmp_root.glob(f"{prefix}*"):
+            if path in active_job_dirs or not path.is_dir():
+                continue
+            try:
+                if max_age_sec <= 0 or (now - path.stat().st_mtime) >= max_age_sec:
+                    shutil.rmtree(path, ignore_errors=True)
+                    removed += 1
+            except Exception:
+                continue
+    if _PREFETCH_DIR.is_dir():
+        active_pf_paths = {v[1] for v in _PREFETCHED_FILES.values()}
+        for item in _PREFETCH_DIR.iterdir():
+            if item in active_pf_paths:
+                continue
+            try:
+                if max_age_sec <= 0 or (now - item.stat().st_mtime) >= max_age_sec:
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        item.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                continue
+    return removed

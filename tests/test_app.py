@@ -724,6 +724,223 @@ def test_prefetched_mp3_cache_and_timing_header(monkeypatch: pytest.MonkeyPatch,
         _PREFETCHED_FILES.pop(track_url, None)
 
 
+def test_multi_result_text_search_returns_ranked_alternatives_with_previews(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    from app.services import search_track_by_text
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, **kwargs):
+            if "api.deezer.com" in url:
+                return FakeResp(
+                    {
+                        "data": [
+                            {
+                                "id": 101,
+                                "title": "Get Lucky (Radio Edit)",
+                                "artist": {"name": "Daft Punk"},
+                                "album": {"title": "Random Access Memories", "cover_xl": "https://cdn-images.dzcdn.net/1.jpg"},
+                                "duration": 248,
+                                "preview": "https://cdnt-preview.dzcdn.net/api/1/1/a.mp3",
+                            },
+                            {
+                                "id": 102,
+                                "title": "Get Lucky (Album Version)",
+                                "artist": {"name": "Daft Punk"},
+                                "album": {"title": "Random Access Memories", "cover_xl": "https://cdn-images.dzcdn.net/2.jpg"},
+                                "duration": 369,
+                                "preview": "https://cdnt-preview.dzcdn.net/api/1/1/b.mp3",
+                            },
+                        ]
+                    }
+                )
+            if "itunes.apple.com" in url:
+                return FakeResp(
+                    {
+                        "results": [
+                            {
+                                "trackId": 201,
+                                "trackName": "Get Lucky (Remix)",
+                                "artistName": "Daft Punk",
+                                "collectionName": "Remixes",
+                                "trackTimeMillis": 310000,
+                                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/100x100bb.jpg",
+                                "trackViewUrl": "https://music.apple.com/us/album/get-lucky/1?i=201",
+                                "previewUrl": "https://audio-ssl.itunes.apple.com/preview.m4a",
+                            }
+                        ]
+                    }
+                )
+            return FakeResp({})
+
+    monkeypatch.setattr("app.services.httpx.AsyncClient", FakeAsyncClient)
+
+    result = asyncio.run(search_track_by_text("Daft Punk - Get Lucky"))
+    assert result.artist == "Daft Punk"
+    assert result.preview_url.startswith("https://")
+    assert len(result.alternatives) == 2
+    alt_titles = {a["title"] for a in result.alternatives}
+    assert "Get Lucky (Remix)" in alt_titles
+    assert all(a["preview_url"].startswith("https://") for a in result.alternatives)
+
+
+def test_preview_proxy_and_redirect_ssrf_protection(monkeypatch: pytest.MonkeyPatch):
+    from app.services import is_safe_preview_url
+
+    assert is_safe_preview_url("https://cdnt-preview.dzcdn.net/api/1/1/sample.mp3")
+    assert is_safe_preview_url("https://audio-ssl.itunes.apple.com/itunes-assets/sample.m4a")
+    assert not is_safe_preview_url("https://evil.example.com/audio.mp3")
+    assert not is_safe_preview_url("http://127.0.0.1:8000/audio.mp3")
+
+    bad_preview = client.get("/api/preview-proxy", params={"url": "https://evil.example.com/a.mp3"})
+    assert bad_preview.status_code == 400
+
+    # Verify redirect to unsafe private host is rejected even if initial URL is allowlisted.
+    class RedirectResp:
+        status_code = 302
+        headers = {"location": "http://127.0.0.1/secret.png"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method: str, url: str):
+            return RedirectResp()
+
+    monkeypatch.setattr("app.main.httpx.AsyncClient", FakeClient)
+    ssrf_resp = client.get("/api/cover-proxy", params={"url": "https://i.scdn.co/image/redirect"})
+    assert ssrf_resp.status_code == 400
+
+
+def test_mp4_job_lifecycle_progress_sse_and_native_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import time
+
+    def fake_mp4_download(url: str, quality: int, out_dir: Path, progress_cb=None, cancel_check=None):
+        if progress_cb:
+            progress_cb(
+                {
+                    "status": "downloading",
+                    "percent": 50.0,
+                    "downloaded_bytes": 5 * 1024 * 1024,
+                    "total_bytes": 10 * 1024 * 1024,
+                    "speed_bytes_s": 2 * 1024 * 1024,
+                    "eta_sec": 3,
+                    "stage_label": "Скачиваем видеопоток...",
+                }
+            )
+            progress_cb({"status": "merging", "percent": 96.0, "stage_label": "Склеиваем видео и аудио в MP4..."})
+        mp4_path = out_dir / "video.mp4"
+        mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+        return mp4_path, "Demo Clip"
+
+    monkeypatch.setattr("app.media._download_youtube_mp4_sync", fake_mp4_download)
+
+    bad = client.post("/api/jobs/mp4", json={"url": "https://open.spotify.com/track/123", "quality": 1080})
+    assert bad.status_code == 400
+
+    created = client.post("/api/jobs/mp4", json={"url": "https://youtu.be/dQw4w9WgXcQ", "quality": 720})
+    assert created.status_code == 200
+    job_id = created.json()["job_id"]
+    assert job_id
+
+    # Wait briefly for background job thread to finish
+    final_state = None
+    for _ in range(30):
+        poll = client.get(f"/api/jobs/mp4/{job_id}")
+        assert poll.status_code == 200
+        final_state = poll.json()
+        if final_state["status"] == "ready":
+            break
+        time.sleep(0.05)
+
+    assert final_state is not None
+    assert final_state["status"] == "ready"
+    assert final_state["percent"] == 100.0
+    assert final_state["filename"] == "Demo Clip (720p).mp4"
+    assert final_state["download_url"] == f"/api/jobs/mp4/{job_id}/file"
+
+    # SSE stream emits ready payload immediately and closes
+    sse = client.get(f"/api/jobs/mp4/{job_id}/events")
+    assert sse.status_code == 200
+    assert "text/event-stream" in sse.headers["content-type"]
+    assert '"status": "ready"' in sse.text
+
+    # Native GET file download works with Content-Disposition
+    file_resp = client.get(final_state["download_url"])
+    assert file_resp.status_code == 200
+    assert file_resp.headers["content-type"] == "video/mp4"
+    assert "Demo%20Clip%20%28720p%29.mp4" in file_resp.headers["content-disposition"]
+    assert file_resp.content.startswith(b"\x00\x00\x00\x18ftypmp42")
+
+    # Delete / cancel cleans up job files
+    del_resp = client.delete(f"/api/jobs/mp4/{job_id}")
+    assert del_resp.status_code == 200
+    assert client.get(final_state["download_url"]).status_code == 404
+
+
+def test_rate_limiter_temp_cleanup_and_pwa_assets(tmp_path: Path):
+    from fastapi import HTTPException
+    from app.main import SlidingWindowLimiter
+    from app.media import cleanup_stale_temp_dirs
+
+    limiter = SlidingWindowLimiter(window_sec=60.0)
+    limiter.check("test", "1.2.3.4", 2)
+    limiter.check("test", "1.2.3.4", 2)
+    with pytest.raises(HTTPException) as exc_info:
+        limiter.check("test", "1.2.3.4", 2)
+    assert exc_info.value.status_code == 429
+    assert "Retry-After" in (exc_info.value.headers or {})
+
+    # Prefetch endpoint validates URL and schedules cleanly
+    pf_bad = client.post("/api/prefetch", json={"url": "http://127.0.0.1/internal"})
+    assert pf_bad.status_code == 400
+
+    # Stale temp cleanup removes old mp3grab_audio_* dirs
+    import tempfile
+
+    stale_dir = Path(tempfile.mkdtemp(prefix="mp3grab_audio_"))
+    assert stale_dir.exists()
+    cleanup_stale_temp_dirs(max_age_sec=0)
+    assert not stale_dir.exists()
+
+    # PWA manifest, service worker, and icons are served cleanly
+    manifest = client.get("/manifest.webmanifest")
+    assert manifest.status_code == 200
+    assert manifest.json()["share_target"]["action"] == "./"
+    assert client.get("/sw.js").status_code == 200
+    assert client.get("/icon.svg").status_code == 200
+    assert client.get("/icon-192.png").status_code == 200
+
+
+
 
 
 
