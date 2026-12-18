@@ -320,9 +320,20 @@
     }
   }
 
-  // Shared 30-second audio preview player
+  // Shared audio preview player (native catalog preview + lazy prefetch/catalog fallback)
+  let previewRequestSeq = 0;
+
+  function setPreviewButtonLoading(btn, loading) {
+    if (!btn) return;
+    btn.classList.toggle("is-loading", loading);
+    if (btn !== els.coverPickBtn) {
+      btn.textContent = loading ? "…" : (btn.classList.contains("is-playing") ? "❚❚" : "▶");
+    }
+  }
+
   function setPreviewButtonPlaying(btn, playing) {
     if (!btn) return;
+    btn.classList.remove("is-loading");
     btn.classList.toggle("is-playing", playing);
     if (btn === els.coverPickBtn) {
       els.tgPlayIcon.classList.toggle("hidden", playing);
@@ -333,10 +344,12 @@
   }
 
   function stopPreviewPlayback() {
+    previewRequestSeq += 1;
     previewAudio.pause();
     previewAudio.removeAttribute("src");
     previewAudio.load();
     if (state.previewButtonEl) {
+      setPreviewButtonLoading(state.previewButtonEl, false);
       setPreviewButtonPlaying(state.previewButtonEl, false);
     }
     state.previewUrl = "";
@@ -344,22 +357,22 @@
     state.previewUsedProxy = false;
   }
 
-  function togglePreviewPlayback(url, btnEl) {
-    if (!url) return;
-    if (state.previewUrl === url && state.previewButtonEl === btnEl && !previewAudio.paused) {
-      stopPreviewPlayback();
-      return;
-    }
-    stopPreviewPlayback();
-    state.previewUrl = url;
+  function _canProxyPreview(url) {
+    return /^https?:\/\//i.test(url) && !url.includes("/api/preview/");
+  }
+
+  function startResolvedPreviewPlayback(rawUrl, btnEl) {
+    if (!rawUrl) return;
+    const playUrl = rawUrl.startsWith("/") ? apiUrl(rawUrl) : rawUrl;
+    state.previewUrl = rawUrl;
     state.previewButtonEl = btnEl;
     state.previewUsedProxy = false;
     setPreviewButtonPlaying(btnEl, true);
-    previewAudio.src = url;
+    previewAudio.src = playUrl;
     previewAudio.play().catch(() => {
-      if (!state.previewUsedProxy && state.previewUrl === url) {
+      if (!state.previewUsedProxy && state.previewUrl === rawUrl && _canProxyPreview(rawUrl)) {
         state.previewUsedProxy = true;
-        previewAudio.src = apiUrl(`/api/preview-proxy?url=${encodeURIComponent(url)}`);
+        previewAudio.src = apiUrl(`/api/preview-proxy?url=${encodeURIComponent(rawUrl)}`);
         previewAudio.play().catch(() => stopPreviewPlayback());
       } else {
         stopPreviewPlayback();
@@ -367,9 +380,69 @@
     });
   }
 
+  async function toggleTrackPreview(track, btnEl, { allowPrefetchWait = false, statusEl = null } = {}) {
+    if (!track || !btnEl) return;
+
+    // Clicking the currently playing or loading button stops playback
+    if (state.previewButtonEl === btnEl && (btnEl.classList.contains("is-playing") || btnEl.classList.contains("is-loading"))) {
+      stopPreviewPlayback();
+      return;
+    }
+
+    stopPreviewPlayback();
+
+    if (track.preview_url) {
+      startResolvedPreviewPlayback(track.preview_url, btnEl);
+      return;
+    }
+
+    const reqId = ++previewRequestSeq;
+    state.previewButtonEl = btnEl;
+    setPreviewButtonLoading(btnEl, true);
+
+    try {
+      const resp = await fetch(apiUrl("/api/preview/resolve"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: track.source_url || "",
+          service: track.service || "",
+          artist: track.artist || "",
+          title: track.title || "",
+          duration: track.duration || null,
+          allow_prefetch_wait: allowPrefetchWait,
+        }),
+      });
+      if (reqId !== previewRequestSeq) return;
+      if (!resp.ok) {
+        throw new Error(await parseErrorResponse(resp));
+      }
+      const data = await resp.json();
+      if (reqId !== previewRequestSeq) return;
+      if (!data.audio_url) {
+        throw new Error("Превью для этого трека недоступно.");
+      }
+      track.preview_url = data.audio_url;
+      if (btnEl === els.coverPickBtn && els.tgPreviewPill) {
+        els.tgPreviewPill.textContent = data.mode === "prefetch" ? "Полное аудио" : "Превью 30с";
+        els.tgPreviewPill.classList.remove("hidden");
+      }
+      startResolvedPreviewPlayback(data.audio_url, btnEl);
+    } catch (err) {
+      if (reqId !== previewRequestSeq) return;
+      stopPreviewPlayback();
+      if (btnEl !== els.coverPickBtn) {
+        btnEl.classList.add("is-unavailable");
+        btnEl.title = err.message || "Превью недоступно";
+      } else if (statusEl) {
+        setStatus(statusEl, err.message || "Превью для этого трека недоступно.", "err");
+      }
+    }
+  }
+
   previewAudio.addEventListener("ended", stopPreviewPlayback);
   previewAudio.addEventListener("error", () => {
-    if (state.previewUrl && !state.previewUsedProxy) {
+    if (state.previewUrl && !state.previewUsedProxy && _canProxyPreview(state.previewUrl)) {
       const retryUrl = state.previewUrl;
       state.previewUsedProxy = true;
       previewAudio.src = apiUrl(`/api/preview-proxy?url=${encodeURIComponent(retryUrl)}`);
@@ -494,13 +567,11 @@
     els.albumInput.value = data.album || "";
 
     const hasPreview = Boolean(data.preview_url);
-    els.tgPreviewPill.classList.toggle("hidden", !hasPreview);
-    els.coverPickBtn.title = hasPreview
-      ? "Нажмите, чтобы прослушать 30-сек превью"
-      : "Нажмите, чтобы загрузить свою обложку";
-    els.tgHint.textContent = hasPreview
-      ? "Нажмите ▶ на обложке для 30-сек превью. Перетащите картинку сюда или нажмите Ctrl+V, чтобы заменить обложку."
-      : "Нажмите на обложку, перетащите картинку сюда или нажмите Ctrl+V, чтобы заменить её.";
+    els.tgPreviewPill.textContent = hasPreview ? "Превью 30с" : "Прослушать";
+    els.tgPreviewPill.classList.remove("hidden");
+    els.coverPickBtn.title = "Нажмите, чтобы прослушать трек";
+    els.tgHint.textContent =
+      "Нажмите ▶ на обложке, чтобы прослушать трек. Перетащите картинку сюда или нажмите Ctrl+V, чтобы заменить обложку.";
 
     if (data.cover_url) {
       setCoverPreviewSrc(apiUrl(`/api/cover-proxy?url=${encodeURIComponent(data.cover_url)}`));
@@ -566,19 +637,17 @@
         row.appendChild(dur);
       }
 
-      if (cand.preview_url) {
-        const playBtn = document.createElement("button");
-        playBtn.type = "button";
-        playBtn.className = "alt-play-btn";
-        playBtn.textContent = "▶";
-        playBtn.title = "Прослушать 30-сек превью";
-        playBtn.setAttribute("aria-label", "Прослушать превью");
-        playBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          togglePreviewPlayback(cand.preview_url, playBtn);
-        });
-        row.appendChild(playBtn);
-      }
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "alt-play-btn";
+      playBtn.textContent = "▶";
+      playBtn.title = "Прослушать превью";
+      playBtn.setAttribute("aria-label", "Прослушать превью");
+      playBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleTrackPreview(cand, playBtn, { allowPrefetchWait: cand.service === "soundcloud" });
+      });
+      row.appendChild(playBtn);
 
       row.addEventListener("click", () => {
         if (state.selectedCandidateIdx === idx) return;
@@ -864,16 +933,16 @@
       });
 
       row.append(check, num, main);
-      if (tr.preview_url) {
-        const playBtn = document.createElement("button");
-        playBtn.type = "button";
-        playBtn.className = "col-track-play";
-        playBtn.textContent = "▶";
-        playBtn.title = "Превью 30 сек";
-        playBtn.setAttribute("aria-label", "Прослушать превью");
-        playBtn.addEventListener("click", () => togglePreviewPlayback(tr.preview_url, playBtn));
-        row.appendChild(playBtn);
-      }
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "col-track-play";
+      playBtn.textContent = "▶";
+      playBtn.title = "Превью 30 сек";
+      playBtn.setAttribute("aria-label", "Прослушать превью");
+      playBtn.addEventListener("click", () =>
+        toggleTrackPreview(tr, playBtn, { allowPrefetchWait: false })
+      );
+      row.appendChild(playBtn);
       row.append(dur, st, dlBtn);
       els.colTrackList.appendChild(row);
     });
@@ -1369,14 +1438,14 @@
     updateTelegramPreview();
   });
 
-  // Telegram cover click: play/pause 30s preview when available, else open cover picker
+  // Telegram cover click: always play/pause track preview (with lazy catalog/prefetch fallback)
   const openCoverPicker = () => els.coverFileInput.click();
   els.coverPickBtn.addEventListener("click", () => {
-    if (state.audioData?.preview_url) {
-      togglePreviewPlayback(state.audioData.preview_url, els.coverPickBtn);
-    } else {
-      openCoverPicker();
-    }
+    if (!state.audioData) return;
+    toggleTrackPreview(state.audioData, els.coverPickBtn, {
+      allowPrefetchWait: true,
+      statusEl: els.audioStatus,
+    });
   });
   els.changeCoverBtn.addEventListener("click", openCoverPicker);
   els.resetCoverBtn.addEventListener("click", clearCustomCover);

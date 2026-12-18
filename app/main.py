@@ -8,7 +8,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import httpx
 from dotenv import load_dotenv
@@ -20,11 +20,13 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from app.media import (
+    await_prefetched_preview_path,
     cancel_mp4_job,
     cleanup_stale_temp_dirs,
     download_tagged_mp3,
     download_youtube_mp4,
     get_mp4_job,
+    get_prefetched_preview_path,
     schedule_audio_prefetch,
     start_mp4_job,
 )
@@ -35,6 +37,7 @@ from app.services import (
     inspect_video_url,
     is_safe_cover_url,
     is_safe_preview_url,
+    lookup_catalog_preview_url,
     resolve_yt_cookies_file,
     validate_url,
 )
@@ -299,6 +302,76 @@ async def preview_proxy(url: str = Query(...)) -> Response:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Не удалось загрузить превью: {exc}") from exc
+
+
+class PreviewResolveRequest(BaseModel):
+    url: str = ""
+    service: str = ""
+    artist: str = ""
+    title: str = ""
+    duration: int | None = None
+    allow_prefetch_wait: bool = True
+
+
+@app.post("/api/preview/resolve")
+async def resolve_preview(payload: PreviewResolveRequest, request: Request) -> dict:
+    """Resolve playable preview audio for any platform: ready prefetch -> Deezer/iTunes catalog -> await prefetch."""
+    rate_limiter.check("inspect", _client_ip(request), RATE_LIMIT_INSPECT_PER_MIN)
+    clean_url = ""
+    if payload.url.strip():
+        try:
+            clean_url = validate_url(payload.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # 1. Instant hit (~0ms) if the full MP3 is already warmed up in the prefetch cache.
+    if clean_url and get_prefetched_preview_path(clean_url) is not None:
+        return {
+            "mode": "prefetch",
+            "audio_url": f"/api/preview/prefetched?url={quote(clean_url, safe='')}",
+        }
+
+    # 2. Fast (~250ms) Deezer / iTunes 30s catalog preview lookup by artist + title.
+    artist = payload.artist[:200].strip()
+    title = payload.title[:200].strip()
+    if artist or title:
+        catalog_url = await lookup_catalog_preview_url(artist, title)
+        if catalog_url:
+            return {"mode": "catalog", "audio_url": catalog_url}
+
+    # 3. For unreleased tracks / YouTube clips missing from catalogs, await active prefetch (or schedule one).
+    if payload.allow_prefetch_wait and clean_url:
+        schedule_audio_prefetch(
+            clean_url,
+            service=payload.service,
+            artist=artist,
+            title=title,
+            duration=payload.duration,
+        )
+        ready_path = await await_prefetched_preview_path(clean_url, timeout=20.0)
+        if ready_path is not None:
+            return {
+                "mode": "prefetch",
+                "audio_url": f"/api/preview/prefetched?url={quote(clean_url, safe='')}",
+            }
+
+    raise HTTPException(status_code=404, detail="Превью для этого трека недоступно.")
+
+
+@app.get("/api/preview/prefetched")
+async def stream_prefetched_preview(url: str = Query(...)) -> FileResponse:
+    try:
+        clean_url = validate_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    path = get_prefetched_preview_path(clean_url)
+    if path is None or not path.exists():
+        raise HTTPException(status_code=404, detail="Кеш превью истёк.")
+    return FileResponse(
+        path=str(path),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.post("/api/download/mp3")

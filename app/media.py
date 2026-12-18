@@ -466,6 +466,34 @@ def _store_prefetched_file(source_url: str, mp3_path: Path, bitrate: int, origin
     _PREFETCHED_FILES[source_url] = (time.monotonic() + _PREFETCH_FILE_TTL_SEC, mp3_path, bitrate, origin)
 
 
+def get_prefetched_preview_path(source_url: str) -> Path | None:
+    """Return path to already-prefetched MP3 on disk (any bitrate) if valid and unexpired."""
+    entry = _PREFETCHED_FILES.get(source_url)
+    if not entry:
+        return None
+    expires_at, path, _, _ = entry
+    if time.monotonic() >= expires_at or not path.exists():
+        _PREFETCHED_FILES.pop(source_url, None)
+        path.unlink(missing_ok=True)
+        return None
+    return path
+
+
+async def await_prefetched_preview_path(source_url: str, timeout: float = 20.0) -> Path | None:
+    """Return prefetched MP3 path immediately if ready, or await an active prefetch task."""
+    ready = get_prefetched_preview_path(source_url)
+    if ready is not None:
+        return ready
+    task = _same_loop_active_task(source_url)
+    if task is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except Exception:
+            pass
+        return get_prefetched_preview_path(source_url)
+    return None
+
+
 def _is_native_mp3_bytes(path: Path) -> bool:
     try:
         with path.open("rb") as fh:

@@ -1667,6 +1667,92 @@ async def search_track_by_text(query: str) -> TrackMetadata:
     return best
 
 
+_PREVIEW_LOOKUP_CACHE: dict[str, tuple[float, str]] = {}
+_PREVIEW_LOOKUP_TTL_SEC = 1800.0
+_PREVIEW_LOOKUP_MAX = 256
+
+
+async def lookup_catalog_preview_url(artist: str, title: str) -> str:
+    """Fast parallel Deezer + iTunes lookup for a 30s audio preview URL matching artist & title."""
+    clean_artist = artist.strip()
+    clean_title = title.strip()
+    q = f"{clean_artist} {clean_title}".strip()[:180]
+    if len(q) < 2:
+        return ""
+
+    cache_key = q.lower()
+    now = time.monotonic()
+    cached = _PREVIEW_LOOKUP_CACHE.get(cache_key)
+    if cached and now < cached[0]:
+        return cached[1]
+
+    artist_tokens = set(_search_tokens(clean_artist)) if clean_artist else set()
+
+    def _is_good_match(cand_artist: str, cand_title: str) -> float:
+        score = _text_match_score(q, cand_artist, cand_title)
+        if score < 0.72:
+            return -1.0
+        if artist_tokens:
+            hay_artist = f"{cand_artist} {cand_title}".lower().replace("ё", "е")
+            hay_tokens = set(_search_tokens(hay_artist))
+            if not any(t in hay_tokens or (len(t) >= 4 and t in hay_artist) for t in artist_tokens):
+                return -1.0
+        return score
+
+    async def _dz(client: httpx.AsyncClient) -> list[tuple[float, str]]:
+        out: list[tuple[float, str]] = []
+        try:
+            resp = await client.get("https://api.deezer.com/search", params={"q": q, "limit": 4})
+            if resp.status_code == 200:
+                for item in resp.json().get("data") or []:
+                    prev = (item.get("preview") or "").strip()
+                    if not prev or not is_safe_preview_url(prev):
+                        continue
+                    sc = _is_good_match(
+                        ((item.get("artist") or {}).get("name") or "").strip(),
+                        (item.get("title") or "").strip(),
+                    )
+                    if sc >= 0:
+                        out.append((sc + 0.02, prev))
+        except Exception:
+            pass
+        return out
+
+    async def _am(client: httpx.AsyncClient) -> list[tuple[float, str]]:
+        out: list[tuple[float, str]] = []
+        try:
+            resp = await client.get(
+                "https://itunes.apple.com/search",
+                params={"term": q, "entity": "song", "limit": 4, "country": "ru"},
+            )
+            if resp.status_code == 200:
+                for item in resp.json().get("results") or []:
+                    prev = (item.get("previewUrl") or "").strip()
+                    if not prev or not is_safe_preview_url(prev):
+                        continue
+                    sc = _is_good_match(
+                        (item.get("artistName") or "").strip(),
+                        (item.get("trackName") or "").strip(),
+                    )
+                    if sc >= 0:
+                        out.append((sc, prev))
+        except Exception:
+            pass
+        return out
+
+    async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": BROWSER_UA}) as client:
+        dz_hits, am_hits = await asyncio.gather(_dz(client), _am(client))
+
+    hits = dz_hits + am_hits
+    best_url = max(hits, key=lambda h: h[0])[1] if hits else ""
+
+    if len(_PREVIEW_LOOKUP_CACHE) >= _PREVIEW_LOOKUP_MAX:
+        oldest_key = min(_PREVIEW_LOOKUP_CACHE, key=lambda k: _PREVIEW_LOOKUP_CACHE[k][0])
+        _PREVIEW_LOOKUP_CACHE.pop(oldest_key, None)
+    _PREVIEW_LOOKUP_CACHE[cache_key] = (now + _PREVIEW_LOOKUP_TTL_SEC, best_url)
+    return best_url
+
+
 async def inspect_audio_url(raw_url: str) -> TrackMetadata | CollectionMetadata:
     stripped = raw_url.strip()
     if stripped and not stripped.startswith(("http://", "https://", "-")) and "://" not in stripped:

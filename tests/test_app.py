@@ -940,6 +940,69 @@ def test_rate_limiter_temp_cleanup_and_pwa_assets(tmp_path: Path):
     assert client.get("/icon-192.png").status_code == 200
 
 
+def test_universal_preview_resolve_prefetch_and_catalog_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    from app.media import _PREFETCHED_FILES, _store_prefetched_file
+
+    # 1. Instant hit from prefetched MP3 cache (works for SoundCloud demos / YouTube / any platform)
+    pf_mp3 = tmp_path / "pf_preview.mp3"
+    pf_mp3.write_bytes(b"ID3\x03\x00\x00" + b"\x00" * 64)
+    sc_url = "https://soundcloud.com/indie/unreleased-demo-preview"
+    _store_prefetched_file(sc_url, pf_mp3, 0, "soundcloud_prefetched")
+    try:
+        res_pf = client.post(
+            "/api/preview/resolve",
+            json={"url": sc_url, "service": "soundcloud", "artist": "Indie", "title": "Demo"},
+        )
+        assert res_pf.status_code == 200
+        body = res_pf.json()
+        assert body["mode"] == "prefetch"
+        assert body["audio_url"].startswith("/api/preview/prefetched?url=")
+
+        stream = client.get(body["audio_url"])
+        assert stream.status_code == 200
+        assert stream.headers["content-type"] == "audio/mpeg"
+        assert stream.content.startswith(b"ID3")
+    finally:
+        _PREFETCHED_FILES.pop(sc_url, None)
+
+    # 2. Fast Deezer/iTunes catalog fallback when prefetch is not cached (e.g., Yandex / Spotify / playlist rows)
+    async def fake_catalog_lookup(artist: str, title: str) -> str:
+        if "кино" in artist.lower():
+            return "https://cdnt-preview.dzcdn.net/api/1/1/kino-preview.mp3"
+        return ""
+
+    monkeypatch.setattr("app.main.lookup_catalog_preview_url", fake_catalog_lookup)
+
+    res_cat = client.post(
+        "/api/preview/resolve",
+        json={
+            "url": "https://music.yandex.ru/track/12345",
+            "service": "yandex",
+            "artist": "Кино",
+            "title": "Группа крови",
+            "allow_prefetch_wait": False,
+        },
+    )
+    assert res_cat.status_code == 200
+    assert res_cat.json() == {
+        "mode": "catalog",
+        "audio_url": "https://cdnt-preview.dzcdn.net/api/1/1/kino-preview.mp3",
+    }
+
+    # 3. Missing preview with allow_prefetch_wait=False returns 404 cleanly
+    res_miss = client.post(
+        "/api/preview/resolve",
+        json={
+            "url": "https://soundcloud.com/nobody/missing-track",
+            "artist": "Nobody",
+            "title": "Missing",
+            "allow_prefetch_wait": False,
+        },
+    )
+    assert res_miss.status_code == 404
+
+
+
 
 
 
