@@ -1,4 +1,4 @@
-const CACHE_NAME = "mp3-grabber-v4";
+const CACHE_NAME = "mp3-grabber-v5";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

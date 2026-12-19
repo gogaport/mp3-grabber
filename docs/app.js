@@ -7,7 +7,7 @@
   const savedPrefs = loadPrefs();
 
   const state = {
-    mode: "audio", // "audio" | "video" | "movie"
+    mode: "audio", // "audio" | "video"
     apiBase: resolveInitialApiBase(),
     audioData: null,
     searchCandidates: [],
@@ -26,9 +26,6 @@
     previewUrl: "",
     previewButtonEl: null,
     previewUsedProxy: false,
-    movieData: null,
-    movieCandidates: [],
-    selectedMovieIdx: 0,
   };
 
   const previewAudio = new Audio();
@@ -38,7 +35,6 @@
   const els = {
     modeAudioBtn: document.getElementById("modeAudioBtn"),
     modeVideoBtn: document.getElementById("modeVideoBtn"),
-    modeMovieBtn: document.getElementById("modeMovieBtn"),
     inspectForm: document.getElementById("inspectForm"),
     urlInput: document.getElementById("urlInput"),
     detectedBadge: document.getElementById("detectedBadge"),
@@ -117,30 +113,6 @@
     downloadMp4Btn: document.getElementById("downloadMp4Btn"),
     videoStatus: document.getElementById("videoStatus"),
 
-    movieResult: document.getElementById("movieResult"),
-    movieLangPill: document.getElementById("movieLangPill"),
-    movieCountPill: document.getElementById("movieCountPill"),
-    movieAlternatives: document.getElementById("movieAlternatives"),
-    toggleMovieAltsBtn: document.getElementById("toggleMovieAltsBtn"),
-    movieAltToggleLabel: document.getElementById("movieAltToggleLabel"),
-    movieAltList: document.getElementById("movieAltList"),
-    moviePosterImg: document.getElementById("moviePosterImg"),
-    moviePosterFallback: document.getElementById("moviePosterFallback"),
-    movieTitle: document.getElementById("movieTitle"),
-    movieMetaRow: document.getElementById("movieMetaRow"),
-    movieGenres: document.getElementById("movieGenres"),
-    movieOverview: document.getElementById("movieOverview"),
-    movieBestWrap: document.getElementById("movieBestWrap"),
-    movieEmptyNote: document.getElementById("movieEmptyNote"),
-    movieFreeSection: document.getElementById("movieFreeSection"),
-    movieFreeList: document.getElementById("movieFreeList"),
-    movieSubSection: document.getElementById("movieSubSection"),
-    movieSubList: document.getElementById("movieSubList"),
-    movieCatalogSection: document.getElementById("movieCatalogSection"),
-    movieCatalogList: document.getElementById("movieCatalogList"),
-    movieStatus: document.getElementById("movieStatus"),
-    movieSourcesNote: document.getElementById("movieSourcesNote"),
-
     serverBtn: document.getElementById("serverBtn"),
     serverDot: document.getElementById("serverDot"),
     serverLabel: document.getElementById("serverLabel"),
@@ -199,7 +171,7 @@
     const item = {
       query: cleanQuery,
       label: cleanLabel.slice(0, 72),
-      mode: mode === "video" || mode === "movie" ? mode : "audio",
+      mode: mode === "video" ? "video" : "audio",
       ts: Date.now(),
     };
     const items = loadHistory().filter(
@@ -230,7 +202,7 @@
 
       const kind = document.createElement("span");
       kind.className = "history-chip-kind";
-      kind.textContent = entry.mode === "video" ? "MP4" : entry.mode === "movie" ? "КИНО" : "MP3";
+      kind.textContent = entry.mode === "video" ? "MP4" : "MP3";
 
       const txt = document.createElement("span");
       txt.className = "history-chip-text";
@@ -338,10 +310,6 @@
   }
 
   function updateDetectedBadge() {
-    if (state.mode === "movie") {
-      els.detectedBadge.classList.add("hidden");
-      return;
-    }
     const val = els.urlInput.value.trim();
     const label = detectServiceName(val);
     if (label) {
@@ -486,38 +454,25 @@
 
   function switchMode(newMode) {
     stopPreviewPlayback();
-    state.mode = newMode === "video" || newMode === "movie" ? newMode : "audio";
-    const isAudio = state.mode === "audio";
-    const isVideo = state.mode === "video";
-    const isMovie = state.mode === "movie";
-
+    state.mode = newMode;
+    const isAudio = newMode === "audio";
     els.modeAudioBtn.classList.toggle("active", isAudio);
     els.modeAudioBtn.setAttribute("aria-selected", String(isAudio));
-    els.modeVideoBtn.classList.toggle("active", isVideo);
-    els.modeVideoBtn.setAttribute("aria-selected", String(isVideo));
-    els.modeMovieBtn.classList.toggle("active", isMovie);
-    els.modeMovieBtn.setAttribute("aria-selected", String(isMovie));
+    els.modeVideoBtn.classList.toggle("active", !isAudio);
+    els.modeVideoBtn.setAttribute("aria-selected", String(!isAudio));
 
-    if (isAudio) {
-      els.urlInput.placeholder = "Ссылка на трек/плейлист или «Исполнитель – Название»...";
-      els.supportedServices.innerHTML =
-        "<span>Spotify</span><span>Яндекс Музыка</span><span>YouTube Music</span><span>SoundCloud</span><span>Apple Music</span><span>Deezer</span>";
-    } else if (isVideo) {
-      els.urlInput.placeholder = "Вставьте ссылку на видео YouTube (youtube.com или youtu.be)...";
-      els.supportedServices.innerHTML =
-        "<span>YouTube MP4</span><span>Full HD · 1080p</span><span>2K · 1440p</span><span>4K · 2160p</span>";
-    } else {
-      els.urlInput.placeholder = "Название фильма или сериала (например, «Брат 1997» или «Интерстеллар»)...";
-      els.supportedServices.innerHTML =
-        "<span>YouTube · полные</span><span>Rutube</span><span>Archive.org</span><span>TMDB / JustWatch</span><span>Русский язык</span>";
-    }
+    els.urlInput.placeholder = isAudio
+      ? "Ссылка на трек/плейлист или «Исполнитель – Название»..."
+      : "Вставьте ссылку на видео YouTube (youtube.com или youtu.be)...";
 
-    updateDetectedBadge();
+    els.supportedServices.innerHTML = isAudio
+      ? "<span>Spotify</span><span>Яндекс Музыка</span><span>YouTube Music</span><span>SoundCloud</span><span>Apple Music</span><span>Deezer</span>"
+      : "<span>YouTube MP4</span><span>Full HD · 1080p</span><span>2K · 1440p</span><span>4K · 2160p</span>";
+
     showError("");
     els.audioResult.classList.toggle("hidden", !isAudio || !state.audioData);
     els.collectionResult.classList.toggle("hidden", !isAudio || !state.collectionData);
-    els.videoResult.classList.toggle("hidden", !isVideo || !state.videoData);
-    els.movieResult.classList.toggle("hidden", !isMovie || !state.movieData);
+    els.videoResult.classList.toggle("hidden", isAudio || !state.videoData);
   }
 
   function updateTelegramPreview() {
@@ -724,7 +679,6 @@
 
     els.collectionResult.classList.add("hidden");
     els.videoResult.classList.add("hidden");
-    els.movieResult.classList.add("hidden");
     els.audioResult.classList.remove("hidden");
   }
 
@@ -996,7 +950,6 @@
     updateCollectionSelectedButton();
     els.audioResult.classList.add("hidden");
     els.videoResult.classList.add("hidden");
-    els.movieResult.classList.add("hidden");
     els.collectionResult.classList.remove("hidden");
   }
 
@@ -1238,391 +1191,7 @@
     updateVideoLimitState();
     els.audioResult.classList.add("hidden");
     els.collectionResult.classList.add("hidden");
-    els.movieResult.classList.add("hidden");
     els.videoResult.classList.remove("hidden");
-  }
-
-  function isSafeExternalUrl(url) {
-    return typeof url === "string" && /^https?:\/\//i.test(url.trim());
-  }
-
-  function formatRuntimeMin(mins) {
-    if (!mins || !Number.isFinite(mins)) return "";
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
-    if (h > 0 && m > 0) return `${h} ч ${m} мин`;
-    if (h > 0) return `${h} ч`;
-    return `${m} мин`;
-  }
-
-  function accessPillClass(access) {
-    if (access === "free") return "movie-access-pill is-free";
-    if (access === "ads") return "movie-access-pill is-ads";
-    return "movie-access-pill is-sub";
-  }
-
-  function buildWatchOptionRow(opt) {
-    const row = document.createElement("div");
-    row.className = "movie-option-item";
-    row.setAttribute("role", "listitem");
-
-    const main = document.createElement("div");
-    main.className = "movie-option-main";
-
-    const top = document.createElement("div");
-    top.className = "movie-option-top";
-
-    const platform = document.createElement("span");
-    platform.className = "movie-option-platform";
-    platform.textContent = opt.platform || "Площадка";
-    top.appendChild(platform);
-
-    const acc = document.createElement("span");
-    acc.className = accessPillClass(opt.access);
-    acc.textContent = opt.access_label || "Бесплатно";
-    top.appendChild(acc);
-
-    if (opt.language && opt.language !== "Русский") {
-      const lang = document.createElement("span");
-      lang.className = "movie-access-pill is-sub";
-      lang.textContent = opt.language;
-      top.appendChild(lang);
-    }
-
-    main.appendChild(top);
-
-    if (opt.title) {
-      const titleEl = document.createElement("div");
-      titleEl.className = "movie-option-title";
-      titleEl.textContent = opt.title;
-      titleEl.title = opt.title;
-      main.appendChild(titleEl);
-    }
-
-    const reasonParts = [];
-    if (opt.channel && opt.channel.toLowerCase() !== (opt.platform || "").toLowerCase()) {
-      reasonParts.push(opt.channel);
-    }
-    if (opt.reason) reasonParts.push(opt.reason);
-    if (reasonParts.length) {
-      const reasonEl = document.createElement("div");
-      reasonEl.className = "movie-option-reason";
-      reasonEl.textContent = reasonParts.join(" · ");
-      main.appendChild(reasonEl);
-    }
-
-    row.appendChild(main);
-
-    if (isSafeExternalUrl(opt.url)) {
-      const link = document.createElement("a");
-      link.className = "btn-ghost btn-sm movie-watch-btn";
-      link.href = opt.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = "Открыть ↗";
-      row.appendChild(link);
-    }
-    return row;
-  }
-
-  function renderMovieAlternatives(candidates, selectedIdx) {
-    els.movieAltList.innerHTML = "";
-    if (!candidates || candidates.length <= 1) {
-      els.movieAlternatives.classList.add("hidden");
-      return;
-    }
-
-    els.movieAlternatives.classList.remove("hidden");
-    els.movieAltToggleLabel.textContent = `Не тот фильм? Ещё варианты (${candidates.length})`;
-
-    candidates.forEach((cand, idx) => {
-      const row = document.createElement("div");
-      row.className = `alt-item${idx === selectedIdx ? " is-selected" : ""}`;
-      row.setAttribute("role", "listitem");
-
-      if (cand.poster_url) {
-        const img = document.createElement("img");
-        img.className = "alt-cover";
-        img.alt = "";
-        img.loading = "lazy";
-        img.src = apiUrl(`/api/cover-proxy?url=${encodeURIComponent(cand.poster_url)}`);
-        img.addEventListener("error", () => {
-          const fb = document.createElement("div");
-          fb.className = "alt-cover-fallback";
-          fb.textContent = "🎬";
-          img.replaceWith(fb);
-        });
-        row.appendChild(img);
-      } else {
-        const fb = document.createElement("div");
-        fb.className = "alt-cover-fallback";
-        fb.textContent = "🎬";
-        row.appendChild(fb);
-      }
-
-      const main = document.createElement("div");
-      main.className = "alt-main";
-
-      const titleEl = document.createElement("div");
-      titleEl.className = "alt-title";
-      titleEl.textContent = cand.title || "Без названия";
-
-      const subParts = [];
-      if (cand.year) subParts.push(String(cand.year));
-      if (cand.media_type === "tv") subParts.push("Сериал");
-      if (cand.original_title && cand.original_title !== cand.title) subParts.push(cand.original_title);
-      if (cand.rating) subParts.push(`★ ${cand.rating}`);
-
-      const subEl = document.createElement("div");
-      subEl.className = "alt-sub";
-      subEl.textContent = subParts.join(" · ") || "Фильм";
-
-      main.append(titleEl, subEl);
-      row.appendChild(main);
-
-      row.addEventListener("click", () => {
-        if (idx === state.selectedMovieIdx) return;
-        selectMovieCandidate(idx);
-      });
-      els.movieAltList.appendChild(row);
-    });
-  }
-
-  async function selectMovieCandidate(idx) {
-    const cand = state.movieCandidates[idx];
-    if (!cand) return;
-    state.selectedMovieIdx = idx;
-    renderMovieAlternatives(state.movieCandidates, idx);
-    els.toggleMovieAltsBtn.setAttribute("aria-expanded", "false");
-    els.movieAltList.classList.add("hidden");
-    setStatus(els.movieStatus, `Ищем бесплатные варианты для «${cand.title}»...`);
-
-    try {
-      const resp = await fetch(apiUrl("/api/movies/watch"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cand),
-      });
-      if (!resp.ok) {
-        throw new Error(await parseErrorResponse(resp));
-      }
-      const watchData = await resp.json();
-      setStatus(els.movieStatus, "");
-      renderMovieResult(
-        {
-          ...watchData,
-          candidates: state.movieCandidates,
-        },
-        idx
-      );
-    } catch (err) {
-      setStatus(els.movieStatus, err.message || "Не удалось подобрать площадки для этого фильма.", "err");
-    }
-  }
-
-  function renderMovieResult(data, selectedIdx = 0) {
-    state.movieData = data;
-    const movie = data.movie || {};
-    const candidates = Array.isArray(data.candidates) && data.candidates.length ? data.candidates : [movie];
-    state.movieCandidates = candidates;
-    state.selectedMovieIdx = selectedIdx;
-
-    els.toggleMovieAltsBtn.setAttribute("aria-expanded", "false");
-    els.movieAltList.classList.add("hidden");
-    renderMovieAlternatives(candidates, selectedIdx);
-
-    // Poster
-    if (movie.poster_url) {
-      els.moviePosterImg.src = apiUrl(`/api/cover-proxy?url=${encodeURIComponent(movie.poster_url)}`);
-      els.moviePosterImg.classList.remove("hidden");
-      els.moviePosterFallback.classList.add("hidden");
-    } else {
-      els.moviePosterImg.removeAttribute("src");
-      els.moviePosterImg.classList.add("hidden");
-      els.moviePosterFallback.classList.remove("hidden");
-    }
-
-    els.movieTitle.textContent = movie.title || "Фильм";
-
-    // Meta row: original title, year, type, duration, rating
-    els.movieMetaRow.innerHTML = "";
-    if (movie.rating) {
-      const ratingEl = document.createElement("span");
-      ratingEl.className = "movie-rating-pill";
-      ratingEl.textContent = `★ ${movie.rating}`;
-      els.movieMetaRow.appendChild(ratingEl);
-    }
-    const metaParts = [];
-    if (movie.year) metaParts.push(String(movie.year));
-    if (movie.media_type === "tv") metaParts.push("Сериал");
-    if (movie.duration_min) metaParts.push(formatRuntimeMin(movie.duration_min));
-    if (movie.original_title && movie.original_title !== movie.title) {
-      metaParts.push(movie.original_title);
-    }
-    if (metaParts.length) {
-      const span = document.createElement("span");
-      span.textContent = metaParts.join(" · ");
-      els.movieMetaRow.appendChild(span);
-    }
-
-    // Genres
-    els.movieGenres.innerHTML = "";
-    const genres = Array.isArray(movie.genres) ? movie.genres.filter(Boolean) : [];
-    if (genres.length) {
-      genres.forEach((g) => {
-        const chip = document.createElement("span");
-        chip.className = "movie-genre-chip";
-        chip.textContent = g;
-        els.movieGenres.appendChild(chip);
-      });
-      els.movieGenres.classList.remove("hidden");
-    } else {
-      els.movieGenres.classList.add("hidden");
-    }
-
-    // Overview
-    if (movie.overview) {
-      els.movieOverview.textContent = movie.overview;
-      els.movieOverview.classList.remove("hidden");
-    } else {
-      els.movieOverview.textContent = "";
-      els.movieOverview.classList.add("hidden");
-    }
-
-    const freeOptions = Array.isArray(data.free_options) ? data.free_options : [];
-    const bestOption = data.best_option || null;
-    const subOptions = Array.isArray(data.subscription_options) ? data.subscription_options : [];
-    const catalogLinks = Array.isArray(data.catalog_links) ? data.catalog_links : [];
-
-    // Header count pill
-    if (freeOptions.length > 0) {
-      els.movieCountPill.textContent = `Найдено бесплатно: ${freeOptions.length}`;
-      els.movieCountPill.classList.remove("hidden");
-    } else {
-      els.movieCountPill.textContent = "Прямых бесплатных нет";
-      els.movieCountPill.classList.remove("hidden");
-    }
-
-    // Best option hero card
-    els.movieBestWrap.innerHTML = "";
-    if (bestOption && isSafeExternalUrl(bestOption.url)) {
-      const card = document.createElement("div");
-      card.className = "movie-best-card";
-
-      const main = document.createElement("div");
-      main.className = "movie-best-main";
-
-      const badges = document.createElement("div");
-      badges.className = "movie-best-badges";
-
-      const bestBadge = document.createElement("span");
-      bestBadge.className = "movie-badge-best";
-      bestBadge.textContent = bestOption.badge || "Лучший вариант";
-      badges.appendChild(bestBadge);
-
-      const accessBadge = document.createElement("span");
-      accessBadge.className = accessPillClass(bestOption.access);
-      accessBadge.textContent = bestOption.access_label || "Бесплатно";
-      badges.appendChild(accessBadge);
-
-      if (bestOption.language && bestOption.language !== "Русский") {
-        const langBadge = document.createElement("span");
-        langBadge.className = "movie-access-pill is-sub";
-        langBadge.textContent = bestOption.language;
-        badges.appendChild(langBadge);
-      }
-
-      const plat = document.createElement("div");
-      plat.className = "movie-best-platform";
-      plat.textContent = bestOption.channel && bestOption.channel.toLowerCase() !== (bestOption.platform || "").toLowerCase()
-        ? `${bestOption.platform} · ${bestOption.channel}`
-        : (bestOption.platform || "Бесплатный просмотр");
-
-      const ttl = document.createElement("div");
-      ttl.className = "movie-best-title";
-      ttl.textContent = bestOption.title || movie.title || "";
-      ttl.title = ttl.textContent;
-
-      const reason = document.createElement("div");
-      reason.className = "movie-best-reason";
-      reason.textContent = bestOption.reason || "Лучший найденный вариант";
-
-      main.append(badges, plat, ttl, reason);
-
-      const watchBtn = document.createElement("a");
-      watchBtn.className = "btn-primary movie-watch-btn";
-      watchBtn.href = bestOption.url;
-      watchBtn.target = "_blank";
-      watchBtn.rel = "noopener noreferrer";
-      watchBtn.textContent = "Смотреть бесплатно ↗";
-
-      card.append(main, watchBtn);
-      els.movieBestWrap.appendChild(card);
-      els.movieBestWrap.classList.remove("hidden");
-      els.movieEmptyNote.classList.add("hidden");
-    } else {
-      els.movieBestWrap.classList.add("hidden");
-      els.movieEmptyNote.classList.remove("hidden");
-    }
-
-    // Remaining free/ads options (exclude the best option already shown in the hero card)
-    const remainingFree = bestOption
-      ? freeOptions.filter((o) => o.url !== bestOption.url)
-      : freeOptions;
-
-    els.movieFreeList.innerHTML = "";
-    if (remainingFree.length) {
-      remainingFree.forEach((opt) => els.movieFreeList.appendChild(buildWatchOptionRow(opt)));
-      els.movieFreeSection.classList.remove("hidden");
-    } else {
-      els.movieFreeSection.classList.add("hidden");
-    }
-
-    // Subscription options
-    els.movieSubList.innerHTML = "";
-    if (subOptions.length) {
-      subOptions.forEach((opt) => els.movieSubList.appendChild(buildWatchOptionRow(opt)));
-      els.movieSubSection.classList.remove("hidden");
-    } else {
-      els.movieSubSection.classList.add("hidden");
-    }
-
-    // Legal catalog fallback links
-    els.movieCatalogList.innerHTML = "";
-    if (catalogLinks.length) {
-      catalogLinks.forEach((item) => {
-        if (!isSafeExternalUrl(item.url)) return;
-        const chip = document.createElement("a");
-        chip.className = "movie-catalog-chip";
-        chip.href = item.url;
-        chip.target = "_blank";
-        chip.rel = "noopener noreferrer";
-        chip.title = item.reason || item.title || "";
-        chip.setAttribute("role", "listitem");
-
-        const nameSpan = document.createElement("span");
-        nameSpan.textContent = item.platform;
-        const arrow = document.createElement("span");
-        arrow.className = "arrow";
-        arrow.textContent = "↗";
-        chip.append(nameSpan, arrow);
-        els.movieCatalogList.appendChild(chip);
-      });
-      els.movieCatalogSection.classList.remove("hidden");
-    } else {
-      els.movieCatalogSection.classList.add("hidden");
-    }
-
-    const sources = Array.isArray(data.sources_checked) ? data.sources_checked : [];
-    els.movieSourcesNote.textContent = sources.length
-      ? `Проверено: ${sources.join(", ")} · только легальные источники`
-      : "Только легальные источники";
-
-    setStatus(els.movieStatus, "");
-    els.audioResult.classList.add("hidden");
-    els.collectionResult.classList.add("hidden");
-    els.videoResult.classList.add("hidden");
-    els.movieResult.classList.remove("hidden");
   }
 
   function extractFilenameFromHeader(disposition, fallback) {
@@ -1727,9 +1296,7 @@
       showError(
         state.mode === "video"
           ? "Вставьте ссылку на видео с YouTube."
-          : state.mode === "movie"
-            ? "Введите название фильма или сериала."
-            : "Вставьте ссылку или введите название трека."
+          : "Вставьте ссылку или введите название трека."
       );
       return;
     }
@@ -1739,23 +1306,6 @@
     setButtonLoading(els.inspectBtn, true, "Ищем...");
 
     try {
-      if (state.mode === "movie") {
-        const resp = await fetch(apiUrl("/api/movies/search"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: url }),
-        });
-        if (!resp.ok) {
-          throw new Error(await parseErrorResponse(resp));
-        }
-        const data = await resp.json();
-        renderMovieResult(data, 0);
-        const movieTitle = data.movie?.title || url;
-        const movieYear = data.movie?.year ? ` (${data.movie.year})` : "";
-        addHistoryItem({ query: url, label: `${movieTitle}${movieYear}`, mode: "movie" });
-        return;
-      }
-
       const resp = await fetch(apiUrl("/api/inspect"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1791,7 +1341,6 @@
   // Event listeners
   els.modeAudioBtn.addEventListener("click", () => switchMode("audio"));
   els.modeVideoBtn.addEventListener("click", () => switchMode("video"));
-  els.modeMovieBtn.addEventListener("click", () => switchMode("movie"));
 
   els.urlInput.addEventListener("input", updateDetectedBadge);
 
@@ -1827,17 +1376,6 @@
     const expanded = els.toggleAltsBtn.getAttribute("aria-expanded") === "true";
     els.toggleAltsBtn.setAttribute("aria-expanded", String(!expanded));
     els.altList.classList.toggle("hidden", expanded);
-  });
-
-  els.toggleMovieAltsBtn.addEventListener("click", () => {
-    const expanded = els.toggleMovieAltsBtn.getAttribute("aria-expanded") === "true";
-    els.toggleMovieAltsBtn.setAttribute("aria-expanded", String(!expanded));
-    els.movieAltList.classList.toggle("hidden", expanded);
-  });
-
-  els.moviePosterImg.addEventListener("error", () => {
-    els.moviePosterImg.classList.add("hidden");
-    els.moviePosterFallback.classList.remove("hidden");
   });
 
   // Swap Artist <-> Title button
@@ -2248,8 +1786,6 @@
 
     if (rawMode === "video") {
       switchMode("video");
-    } else if (rawMode === "movie" || rawMode === "movies") {
-      switchMode("movie");
     } else if (rawMode === "audio") {
       switchMode("audio");
     }
