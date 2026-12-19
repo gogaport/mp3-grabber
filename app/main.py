@@ -30,6 +30,11 @@ from app.media import (
     schedule_audio_prefetch,
     start_mp4_job,
 )
+from app.movies import (
+    MovieCandidate,
+    resolve_movie_watch_options,
+    search_movie_and_watch,
+)
 from app.services import (
     BROWSER_UA,
     get_yandex_proxy,
@@ -204,6 +209,24 @@ class VideoDownloadRequest(BaseModel):
     quality: int = 1080
 
 
+class MovieSearchRequest(BaseModel):
+    query: str
+
+
+class MovieWatchRequest(BaseModel):
+    id: str = ""
+    title: str
+    original_title: str = ""
+    year: int | None = None
+    media_type: str = "movie"
+    overview: str = ""
+    poster_url: str = ""
+    rating: float | None = None
+    genres: list[str] = []
+    duration_min: int | None = None
+    tmdb_id: int | None = None
+
+
 @app.get("/api/health")
 async def health() -> dict:
     return {
@@ -216,7 +239,45 @@ async def health() -> dict:
         "spotify_api": bool(
             os.getenv("SPOTIFY_CLIENT_ID", "").strip() and os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
         ),
+        "tmdb_api": bool(os.getenv("TMDB_API_KEY", "").strip()),
     }
+
+
+@app.post("/api/movies/search")
+async def api_search_movies(payload: MovieSearchRequest, request: Request) -> dict:
+    rate_limiter.check("inspect", _client_ip(request), RATE_LIMIT_INSPECT_PER_MIN)
+    try:
+        return await search_movie_and_watch(payload.query)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка поиска фильма: {exc}") from exc
+
+
+@app.post("/api/movies/watch")
+async def api_resolve_movie_watch(payload: MovieWatchRequest, request: Request) -> dict:
+    rate_limiter.check("inspect", _client_ip(request), RATE_LIMIT_INSPECT_PER_MIN)
+    title = payload.title.strip()[:200]
+    if len(title) < 2:
+        raise HTTPException(status_code=400, detail="Укажите название фильма.")
+    mtype = payload.media_type if payload.media_type in ("movie", "tv") else "movie"
+    candidate = MovieCandidate(
+        id=payload.id.strip()[:120] or f"custom:{mtype}:{title.lower()}",
+        title=title,
+        original_title=payload.original_title.strip()[:200],
+        year=payload.year,
+        media_type=mtype,
+        overview=payload.overview.strip()[:360],
+        poster_url=payload.poster_url.strip()[:500],
+        rating=payload.rating,
+        genres=[g.strip()[:40] for g in payload.genres[:5] if g.strip()],
+        duration_min=payload.duration_min,
+        tmdb_id=payload.tmdb_id,
+    )
+    try:
+        return await resolve_movie_watch_options(candidate)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка подбора площадок: {exc}") from exc
 
 
 @app.post("/api/inspect")
@@ -225,6 +286,8 @@ async def inspect_link(payload: InspectRequest, request: Request) -> dict:
     try:
         if payload.mode == "video":
             return await inspect_video_url(payload.url)
+        if payload.mode == "movie":
+            return await search_movie_and_watch(payload.url)
         meta = await inspect_audio_url(payload.url)
         if meta.kind == "track" and meta.source_url:
             schedule_audio_prefetch(

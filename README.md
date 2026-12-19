@@ -72,6 +72,7 @@ python -m pytest
 | `YANDEX_PROXY` | HTTP/SOCKS5 прокси (RU/СНГ) для запросов к Яндекс Музыке |
 | `YANDEX_MUSIC_TOKEN` | OAuth-токен Яндекс Музыки для прямого скачивания MP3 |
 | `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` | Опциональные ключи Spotify API |
+| `TMDB_API_KEY` | Опциональный ключ TMDB (v3 key или v4 Bearer) для расширенных метаданных фильмов и площадок JustWatch |
 | `CORS_ORIGINS` | Разрешённые домены для CORS (по умолчанию `*`) |
 | `MAX_AUDIO_DURATION_SEC`, `MAX_AUDIO_SIZE_MB` | Лимиты аудио (`1800` сек / `150` МБ) |
 | `MAX_VIDEO_DURATION_SEC`, `MAX_VIDEO_SIZE_MB` | Лимиты видео (`7200` сек / `1500` МБ) |
@@ -79,7 +80,9 @@ python -m pytest
 
 ## HTTP API
 
-- `GET /api/health` — статус сервера и доступных компонентов (`ffmpeg`, `deno`, `yt_cookies`, `yandex_proxy`).
+- `GET /api/health` — статус сервера и доступных компонентов (`ffmpeg`, `deno`, `yt_cookies`, `yandex_proxy`, `tmdb_api`).
 - `POST /api/inspect` — разбор ссылки (трек / альбом / плейлист / видео) или текстового запроса.
+- `POST /api/movies/search` — поиск фильма на русском и подбор лучших легальных бесплатных площадок (YouTube, Rutube, Internet Archive, TMDB / JustWatch).
+- `POST /api/movies/watch` — подбор легальных бесплатных вариантов для выбранного кандидата из результатов поиска.
 - `POST /api/download/mp3` — скачивание и тегирование MP3 (с опциональной пользовательской обложкой).
 - `POST /api/download/mp4` — скачивание видео с YouTube в выбранном качестве.

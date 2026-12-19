@@ -35,6 +35,11 @@ ALLOWED_COVER_HOST_SUFFIXES = (
     "dzcdn.net",
     "deezer.com",
     "bcbits.com",
+    "tmdb.org",
+    "wikimedia.org",
+    "rutube.ru",
+    "rtbcdn.ru",
+    "archive.org",
 )
 
 ALLOWED_PREVIEW_HOST_SUFFIXES = (

@@ -36,8 +36,8 @@
 
     <main class="workspace">
       <section class="hero">
-        <h1>Скачать музыку и видео по ссылке</h1>
-        <p class="subtitle">Треки в MP3 с обложкой и тегами <code>Исполнитель – Название</code> и видео с YouTube в MP4 до 4K</p>
+        <h1>Скачать музыку, видео и найти фильмы</h1>
+        <p class="subtitle">Треки в MP3 с обложкой и тегами <code>Исполнитель – Название</code>, видео YouTube в MP4 до 4K и поиск бесплатных фильмов на русском</p>
       </section>
 
       <div id="serverBanner" class="notice-banner hidden" role="status">
@@ -55,6 +55,9 @@
           </button>
           <button type="button" id="modeVideoBtn" class="mode-tab" role="tab" aria-selected="false" data-mode="video">
             YouTube · MP4
+          </button>
+          <button type="button" id="modeMovieBtn" class="mode-tab" role="tab" aria-selected="false" data-mode="movie">
+            Фильмы · Бесплатно
           </button>
         </div>
 
@@ -316,6 +319,66 @@
           </div>
         </div>
         <div id="videoStatus" class="status-line hidden" role="status"></div>
+      </section>
+
+      <!-- MOVIE FREE WATCH SEARCH -->
+      <section id="movieResult" class="panel result-panel hidden" aria-label="Где посмотреть фильм бесплатно">
+        <div class="section-head">
+          <span class="section-label">Где посмотреть бесплатно</span>
+          <div class="section-head-pills">
+            <span id="movieLangPill" class="meta-pill meta-pill-accent">Русский</span>
+            <span id="movieCountPill" class="meta-pill"></span>
+          </div>
+        </div>
+
+        <!-- MULTI-MOVIE CANDIDATE PICKER -->
+        <div id="movieAlternatives" class="search-alts hidden" aria-label="Другие подходящие фильмы">
+          <button type="button" id="toggleMovieAltsBtn" class="search-alts-toggle" aria-expanded="false">
+            <span id="movieAltToggleLabel">Не тот фильм? Ещё варианты</span>
+            <svg class="alt-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="movieAltList" class="alt-list hidden" role="list"></div>
+        </div>
+
+        <div class="movie-header">
+          <div class="movie-poster-wrap">
+            <img id="moviePosterImg" class="movie-poster hidden" alt="Постер фильма" />
+            <div id="moviePosterFallback" class="movie-poster-fallback" aria-hidden="true">🎬</div>
+          </div>
+          <div class="movie-info">
+            <h2 id="movieTitle" class="movie-title">Название фильма</h2>
+            <div id="movieMetaRow" class="movie-meta-row"></div>
+            <div id="movieGenres" class="movie-genres hidden"></div>
+            <p id="movieOverview" class="movie-overview hidden"></p>
+          </div>
+        </div>
+
+        <div id="movieBestWrap" class="movie-best-wrap hidden"></div>
+
+        <div id="movieEmptyNote" class="movie-empty-note hidden" role="status">
+          <strong>Прямых бесплатных вариантов на русском сейчас не найдено.</strong>
+          <span>Проверьте подписки или легальные каталоги ниже — иногда фильм доступен там бесплатно с рекламой или по акции.</span>
+        </div>
+
+        <div id="movieFreeSection" class="movie-options-section hidden">
+          <span class="section-label">Другие бесплатные варианты</span>
+          <div id="movieFreeList" class="movie-option-list" role="list"></div>
+        </div>
+
+        <div id="movieSubSection" class="movie-options-section hidden">
+          <span class="section-label">По подписке</span>
+          <div id="movieSubList" class="movie-option-list" role="list"></div>
+        </div>
+
+        <div id="movieCatalogSection" class="movie-options-section hidden">
+          <span class="section-label">Проверить в легальных каталогах</span>
+          <div id="movieCatalogList" class="movie-catalog-grid" role="list"></div>
+        </div>
+
+        <div id="movieStatus" class="status-line hidden" role="status"></div>
+        <div id="movieSourcesNote" class="movie-sources-note"></div>
       </section>
     </main>
   </div>
