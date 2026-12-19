@@ -221,7 +221,7 @@ def split_artist_title(raw_title: str, fallback_artist: str = "") -> tuple[str, 
 
 
 def resolve_yt_cookies_file() -> str | None:
-    """Resolve YouTube cookies from file, Render Secret File (/etc/secrets/cookies.txt), or env var."""
+    """Resolve YouTube cookies from YT_COOKIES_FILE, /etc/secrets/cookies.txt, or env var."""
     import shutil
     import tempfile
 
@@ -233,7 +233,7 @@ def resolve_yt_cookies_file() -> str | None:
     ]
     for path in file_candidates:
         if path and os.path.isfile(path):
-            # Copy to /tmp because Render mounts /etc/secrets as read-only and yt-dlp may update cookies.
+            # Copy to /tmp because mounted secret/cookies files may be read-only and yt-dlp may update cookies.
             shutil.copyfile(path, writable_copy)
             os.chmod(writable_copy, 0o600)
             return str(writable_copy)

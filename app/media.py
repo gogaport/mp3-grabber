@@ -1144,7 +1144,7 @@ async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Pat
             if _is_youtube_auth_error(exc):
                 raise RuntimeError(
                     "YouTube запросил авторизацию с IP сервера. "
-                    "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                    "Добавьте cookies.txt на сервер (YT_COOKIES_FILE, YT_COOKIES_BASE64 или /etc/secrets/cookies.txt)."
                 ) from exc
             raise
 
@@ -1301,7 +1301,7 @@ async def _run_mp4_job(job: Mp4Job) -> None:
         if _is_youtube_auth_error(exc):
             job.error = (
                 "YouTube запросил авторизацию с IP сервера. "
-                "Добавьте файл cookies.txt в Render → Environment → Secret Files."
+                "Добавьте cookies.txt на сервер (YT_COOKIES_FILE, YT_COOKIES_BASE64 или /etc/secrets/cookies.txt)."
             )
         else:
             job.error = f"Ошибка скачивания MP4: {exc}"

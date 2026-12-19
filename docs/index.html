@@ -43,7 +43,7 @@
       <div id="serverBanner" class="notice-banner hidden" role="status">
         <div>
           <strong>Нужен адрес бэкенд-сервера.</strong>
-          <span>GitHub Pages раздаёт только интерфейс — укажите URL вашего развёрнутого сервера (Render / Railway / VPS).</span>
+          <span>GitHub Pages раздаёт только интерфейс — укажите URL вашего развёрнутого сервера (VPS).</span>
         </div>
         <button type="button" id="openServerModalFromBanner" class="btn-ghost btn-sm">Указать URL</button>
       </div>
@@ -391,12 +391,12 @@
         <button type="button" id="closeServerModal" class="icon-btn" aria-label="Закрыть">✕</button>
       </div>
       <p class="modal-desc">
-        Если сайт открыт на GitHub Pages, укажите URL вашего бэкенда (например, <code>https://mp3-grabber.onrender.com</code>).
+        Если сайт открыт на GitHub Pages, укажите URL вашего бэкенда на VPS (например, <code>https://grabber.gogaportwine.online</code>).
         Если открыт напрямую с сервера — оставьте поле пустым.
       </p>
       <label class="field">
         <span>URL бэкенда</span>
-        <input type="url" id="apiBaseInput" placeholder="https://your-backend.onrender.com" />
+        <input type="url" id="apiBaseInput" placeholder="https://grabber.gogaportwine.online" />
       </label>
       <div id="serverHealthMsg" class="status-line hidden"></div>
       <div class="modal-actions">
