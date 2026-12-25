@@ -1,10 +1,9 @@
-const CACHE_NAME = "mp3-grabber-v5";
+const CACHE_NAME = "mp3-grabber-v6";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
-  "./config.js",
   "./manifest.webmanifest",
   "./icon.svg",
   "./icon-192.png",

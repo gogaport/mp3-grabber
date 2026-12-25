@@ -1,5 +1,4 @@
 (() => {
-  const STORAGE_API_KEY = "mp3_grabber_api_base";
   const STORAGE_PREFS_KEY = "mp3_grabber_prefs";
   const STORAGE_HISTORY_KEY = "mp3_grabber_history";
   const MAX_HISTORY_ITEMS = 15;
@@ -8,7 +7,6 @@
 
   const state = {
     mode: "audio", // "audio" | "video"
-    apiBase: resolveInitialApiBase(),
     audioData: null,
     searchCandidates: [],
     selectedCandidateIdx: 0,
@@ -112,27 +110,7 @@
     videoCancelBtn: document.getElementById("videoCancelBtn"),
     downloadMp4Btn: document.getElementById("downloadMp4Btn"),
     videoStatus: document.getElementById("videoStatus"),
-
-    serverBtn: document.getElementById("serverBtn"),
-    serverDot: document.getElementById("serverDot"),
-    serverLabel: document.getElementById("serverLabel"),
-    serverBanner: document.getElementById("serverBanner"),
-    openServerModalFromBanner: document.getElementById("openServerModalFromBanner"),
-    serverModal: document.getElementById("serverModal"),
-    closeServerModal: document.getElementById("closeServerModal"),
-    apiBaseInput: document.getElementById("apiBaseInput"),
-    serverHealthMsg: document.getElementById("serverHealthMsg"),
-    clearApiBaseBtn: document.getElementById("clearApiBaseBtn"),
-    saveApiBaseBtn: document.getElementById("saveApiBaseBtn"),
   };
-
-  function resolveInitialApiBase() {
-    const saved = (localStorage.getItem(STORAGE_API_KEY) || "").trim();
-    if (saved) return saved.replace(/\/+$/, "");
-    const configured = (window.MP3_GRABBER_API_BASE || "").trim();
-    if (configured) return configured.replace(/\/+$/, "");
-    return "";
-  }
 
   function loadPrefs() {
     try {
@@ -227,12 +205,7 @@
   }
 
   function apiUrl(path) {
-    return `${state.apiBase}${path}`;
-  }
-
-  function isStaticHostWithoutApi() {
-    const host = window.location.hostname;
-    return (host.endsWith(".github.io") || window.location.protocol === "file:") && !state.apiBase;
+    return path;
   }
 
   function setButtonLoading(btn, loading, loadingText) {
@@ -1239,57 +1212,6 @@
     a.remove();
   }
 
-  async function checkServerHealth(showModalMsg = false, retryBudget = 2) {
-    if (isStaticHostWithoutApi()) {
-      els.serverDot.className = "status-dot offline";
-      els.serverLabel.textContent = "Указать сервер";
-      els.serverBanner.classList.remove("hidden");
-      return false;
-    }
-
-    const slowTimer = setTimeout(() => {
-      els.serverDot.className = "status-dot waking";
-      els.serverLabel.textContent = "Пробуждаем...";
-    }, 1400);
-
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 18000);
-      const resp = await fetch(apiUrl("/api/health"), { method: "GET", signal: controller.signal });
-      clearTimeout(timeoutId);
-      clearTimeout(slowTimer);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      if (data.status === "ok") {
-        els.serverDot.className = "status-dot online";
-        els.serverLabel.textContent = state.apiBase ? "Подключён" : "Сервер онлайн";
-        els.serverBanner.classList.add("hidden");
-        if (showModalMsg) {
-          setStatus(els.serverHealthMsg, "Сервер доступен и готов к работе.", "ok");
-        }
-        return true;
-      }
-      throw new Error("Некорректный ответ");
-    } catch {
-      clearTimeout(slowTimer);
-      if (retryBudget > 0 && !showModalMsg) {
-        els.serverDot.className = "status-dot waking";
-        els.serverLabel.textContent = "Пробуждаем...";
-        await new Promise((r) => setTimeout(r, 2800));
-        return checkServerHealth(false, retryBudget - 1);
-      }
-      els.serverDot.className = "status-dot offline";
-      els.serverLabel.textContent = "Нет связи";
-      if (window.location.hostname.endsWith(".github.io")) {
-        els.serverBanner.classList.remove("hidden");
-      }
-      if (showModalMsg) {
-        setStatus(els.serverHealthMsg, "Не удалось подключиться к серверу. Проверьте URL и CORS.", "err");
-      }
-      return false;
-    }
-  }
-
   async function runInspect() {
     const url = els.urlInput.value.trim();
     if (!url) {
@@ -1330,7 +1252,7 @@
       }
     } catch (err) {
       const msg = err instanceof TypeError
-        ? "Нет связи с сервером. Проверьте, запущен ли бэкенд (кнопка «Сервер» сверху)."
+        ? "Нет связи с сервером. Попробуйте ещё раз чуть позже."
         : err.message;
       showError(msg);
     } finally {
@@ -1725,46 +1647,6 @@
     }
   });
 
-  // Server modal controls
-  function openServerModal() {
-    els.apiBaseInput.value = state.apiBase;
-    setStatus(els.serverHealthMsg, "");
-    els.serverModal.classList.remove("hidden");
-    els.apiBaseInput.focus();
-  }
-
-  function closeServerModal() {
-    els.serverModal.classList.add("hidden");
-  }
-
-  els.serverBtn.addEventListener("click", openServerModal);
-  els.openServerModalFromBanner.addEventListener("click", openServerModal);
-  els.closeServerModal.addEventListener("click", closeServerModal);
-  els.serverModal.addEventListener("click", (e) => {
-    if (e.target === els.serverModal) closeServerModal();
-  });
-
-  els.clearApiBaseBtn.addEventListener("click", async () => {
-    state.apiBase = "";
-    localStorage.removeItem(STORAGE_API_KEY);
-    els.apiBaseInput.value = "";
-    await checkServerHealth(true, 0);
-  });
-
-  els.saveApiBaseBtn.addEventListener("click", async () => {
-    const val = els.apiBaseInput.value.trim().replace(/\/+$/, "");
-    state.apiBase = val;
-    if (val) {
-      localStorage.setItem(STORAGE_API_KEY, val);
-    } else {
-      localStorage.removeItem(STORAGE_API_KEY);
-    }
-    const ok = await checkServerHealth(true, 0);
-    if (ok) {
-      setTimeout(closeServerModal, 600);
-    }
-  });
-
   // Parse URL params & Web Share Target (?url=, ?q=, ?text=, ?title=, ?mode=)
   function handleIncomingShareOrQuery() {
     const params = new URLSearchParams(window.location.search);
@@ -1810,7 +1692,5 @@
   // Initialize UI
   applySavedPrefs();
   renderHistory();
-  checkServerHealth(false, 2).then(() => {
-    handleIncomingShareOrQuery();
-  });
+  handleIncomingShareOrQuery();
 })();

@@ -27,11 +27,6 @@
         </span>
         <span class="brand-name">MP3 Grabber</span>
       </div>
-
-      <button type="button" id="serverBtn" class="server-pill" title="Настройка адреса сервера (для GitHub Pages)">
-        <span id="serverDot" class="status-dot" aria-hidden="true"></span>
-        <span id="serverLabel">Сервер</span>
-      </button>
     </header>
 
     <main class="workspace">
@@ -39,14 +34,6 @@
         <h1>Скачать музыку и видео по ссылке</h1>
         <p class="subtitle">Треки в MP3 с обложкой и тегами <code>Исполнитель – Название</code> и видео с YouTube в MP4 до 4K</p>
       </section>
-
-      <div id="serverBanner" class="notice-banner hidden" role="status">
-        <div>
-          <strong>Нужен адрес бэкенд-сервера.</strong>
-          <span>GitHub Pages раздаёт только интерфейс — укажите URL вашего развёрнутого сервера (VPS).</span>
-        </div>
-        <button type="button" id="openServerModalFromBanner" class="btn-ghost btn-sm">Указать URL</button>
-      </div>
 
       <section class="panel" aria-label="Загрузка по ссылке">
         <div class="mode-switch" role="tablist" aria-label="Режим работы">
@@ -320,30 +307,6 @@
     </main>
   </div>
 
-  <!-- BACKEND URL SETTINGS MODAL (FOR GITHUB PAGES) -->
-  <div id="serverModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="serverModalTitle">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h3 id="serverModalTitle">Адрес сервера API</h3>
-        <button type="button" id="closeServerModal" class="icon-btn" aria-label="Закрыть">✕</button>
-      </div>
-      <p class="modal-desc">
-        Если сайт открыт на GitHub Pages, укажите URL вашего бэкенда на VPS (например, <code>https://grabber.gogaportwine.online</code>).
-        Если открыт напрямую с сервера — оставьте поле пустым.
-      </p>
-      <label class="field">
-        <span>URL бэкенда</span>
-        <input type="url" id="apiBaseInput" placeholder="https://grabber.gogaportwine.online" />
-      </label>
-      <div id="serverHealthMsg" class="status-line hidden"></div>
-      <div class="modal-actions">
-        <button type="button" id="clearApiBaseBtn" class="btn-ghost">Сбросить</button>
-        <button type="button" id="saveApiBaseBtn" class="btn-primary">Сохранить и проверить</button>
-      </div>
-    </div>
-  </div>
-
-  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
