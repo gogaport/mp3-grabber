@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -22,10 +24,17 @@ from app.services import (
     validate_url,
 )
 from app.tagger import prepare_square_cover
+from app.transcribe.config import TranscribeSettings
+from app.transcribe.downloader import normalize_audio
+from app.transcribe.engine import WhisperTranscriber
+from app.transcribe.exporter import export_txt
 
-logger = logging.getLogger("mp3grabber.bot")
+logger = logging.getLogger("gogamedia.bot")
 
 TELEGRAM_MAX_FILE_BYTES = 50 * 1024 * 1024  # Telegram Bot API upload limit (50 MB)
+TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile limit (20 MB)
+TELEGRAM_MAX_MESSAGE_CHARS = 4000
+TELEGRAM_DOC_THRESHOLD_CHARS = 12000
 DEFAULT_WEB_URL = "https://grabber.gogaportwine.online"
 URL_EXTRACT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 PENDING_LINK_TTL_SEC = 900.0
@@ -35,15 +44,45 @@ PENDING_LINK_MAX = 256
 BOT_VIDEO_CHOICE_SERVICES = frozenset({"youtube"}) | SOCIAL_VIDEO_SERVICES
 
 HELP_TEXT = (
-    "👋 Привет! Я <b>MP3 Grabber Bot</b>.\n\n"
+    "👋 Привет! Я <b>gogaMedia Bot</b>.\n\n"
     "Что я умею:\n"
     "• <b>Музыка → MP3 (320 kbps)</b> с обложкой, тегами и текстом песни (LRCLIB):\n"
     "  Spotify, Яндекс Музыка, YouTube Music, SoundCloud, Apple Music, Deezer\n"
     "• <b>Поиск по названию</b>: просто отправь <code>Исполнитель - Название</code>\n"
     "• <b>Видео → MP4 или MP3</b>:\n"
-    "  YouTube / Shorts, TikTok (без водяного знака), Instagram Reels, X/Twitter, Reddit, Pinterest, Twitch, VK Видео\n\n"
-    f"🌐 Веб-версия (альбомы ZIP, 4K, обрезка, субтитры): {DEFAULT_WEB_URL}"
+    "  YouTube / Shorts, TikTok (без водяного знака), Instagram Reels, X/Twitter, Reddit, Pinterest, Twitch, VK Видео\n"
+    "• <b>Расшифровка речи в текст</b>:\n"
+    "  отправь или перешли голосовое сообщение или кружок — расшифрую в текст\n\n"
+    f"🌐 Веб-версия (альбомы ZIP, 4K, обрезка, расшифровка файлов и ссылок): {DEFAULT_WEB_URL}"
 )
+
+
+def split_telegram_chunks(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_CHARS) -> list[str]:
+    """Split long text into Telegram-safe chunks preferring paragraph/line/word boundaries."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_len:
+        return [cleaned]
+
+    chunks: list[str] = []
+    remaining = cleaned
+    while len(remaining) > max_len:
+        window = remaining[:max_len]
+        split_at = window.rfind("\n\n")
+        if split_at < max_len // 2:
+            split_at = window.rfind("\n")
+        if split_at < max_len // 2:
+            split_at = window.rfind(" ")
+        if split_at <= 0:
+            split_at = max_len
+        chunk = remaining[:split_at].strip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_at:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 def parse_allowed_users(raw: str | None) -> set[int]:
@@ -78,17 +117,25 @@ class TelegramBot:
         allowed_users: set[int] | None = None,
         web_url: str = DEFAULT_WEB_URL,
         client: httpx.AsyncClient | None = None,
+        transcriber: WhisperTranscriber | None = None,
     ) -> None:
         self.token = token.strip()
         self.api_base = f"https://api.telegram.org/bot{self.token}"
+        self.file_api_base = f"https://api.telegram.org/file/bot{self.token}"
         self.allowed_users: set[int] = set(allowed_users or ())
         self.web_url = web_url.rstrip("/")
         self._external_client = client is not None
         self._client: httpx.AsyncClient = client or httpx.AsyncClient(timeout=45.0)
+        self._transcriber: WhisperTranscriber | None = transcriber
         self._offset: int = 0
         self._pending_links: dict[str, tuple[float, str]] = {}
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._running = False
+
+    def _get_transcriber(self) -> WhisperTranscriber:
+        if self._transcriber is None:
+            self._transcriber = WhisperTranscriber(TranscribeSettings.from_env())
+        return self._transcriber
 
     def is_user_allowed(self, user_id: int | None) -> bool:
         if not self.allowed_users:
@@ -339,6 +386,153 @@ class TelegramBot:
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    async def download_telegram_file(
+        self,
+        file_id: str,
+        dest_dir: Path,
+        fallback_ext: str = "ogg",
+    ) -> Path:
+        """Fetch a Telegram file via Bot API getFile and download it into dest_dir."""
+        meta = await self.api_call("getFile", data={"file_id": file_id}, timeout=30.0)
+        file_info = meta.get("result") or {}
+        remote_path = str(file_info.get("file_path") or "").strip()
+        if not remote_path:
+            raise RuntimeError("Telegram не вернул путь к файлу.")
+
+        file_size = int(file_info.get("file_size") or 0)
+        if file_size > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"Файл превышает лимит Telegram для скачивания ботом (20 МБ). "
+                f"Загрузите его в веб-версии: {self.web_url}"
+            )
+
+        ext = Path(remote_path).suffix.lstrip(".").lower() or fallback_ext
+        local_path = dest_dir / f"tg_media.{ext}"
+        download_url = f"{self.file_api_base}/{remote_path.lstrip('/')}"
+        resp = await self._client.get(download_url, timeout=90.0)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Не удалось скачать файл из Telegram (HTTP {resp.status_code}).")
+        data = resp.content
+        if not data:
+            raise ValueError("Получен пустой файл из Telegram.")
+        if len(data) > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"Файл превышает лимит Telegram для скачивания ботом (20 МБ). "
+                f"Загрузите его в веб-версии: {self.web_url}"
+            )
+        local_path.write_bytes(data)
+        return local_path
+
+    async def _transcribe_voice_message(
+        self,
+        chat_id: int,
+        media_obj: dict[str, Any],
+        kind: str,
+    ) -> None:
+        file_id = str(media_obj.get("file_id") or "").strip()
+        if not file_id:
+            return
+
+        transcriber = self._get_transcriber()
+        if not transcriber.is_available():
+            await self.send_message(
+                chat_id,
+                "⚠️ Расшифровка речи временно недоступна на сервере (не установлен faster-whisper).",
+            )
+            return
+
+        file_size = int(media_obj.get("file_size") or 0)
+        if file_size > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            await self.send_message(
+                chat_id,
+                (
+                    "⚠️ Файл больше 20 МБ — это лимит Telegram на скачивание ботом.\n"
+                    f"Расшифруйте его в веб-версии (до 200 МБ): {self.web_url}"
+                ),
+            )
+            return
+
+        label = "видеосообщение" if kind == "video_note" else "голосовое сообщение"
+        status_msg_id = await self.send_message(chat_id, f"🎙 Расшифровываю {label}...")
+        tmp_dir: Path | None = None
+        try:
+            await self.send_chat_action(chat_id, "typing")
+            tmp_dir = Path(tempfile.mkdtemp(prefix="gogamedia_bot_voice_"))
+            fallback_ext = "mp4" if kind == "video_note" else "ogg"
+            raw_path = await self.download_telegram_file(file_id, tmp_dir, fallback_ext=fallback_ext)
+
+            settings = transcriber.settings
+            media = await asyncio.to_thread(
+                normalize_audio,
+                raw_path,
+                tmp_dir,
+                title=kind,
+                max_duration_sec=settings.max_duration_sec,
+                ffmpeg_timeout_sec=settings.ffmpeg_timeout_sec,
+                make_playback=False,
+            )
+
+            await self.send_chat_action(chat_id, "typing")
+            result = await asyncio.to_thread(
+                transcriber.transcribe,
+                media.wav_path,
+                language="auto",
+                quality="fast",
+                vad_filter=True,
+                duration_hint=media.duration,
+            )
+
+            plain_text = export_txt(result.segments).strip()
+            if not plain_text:
+                if status_msg_id:
+                    await self.edit_message(chat_id, status_msg_id, "🤷 Речь не распознана.")
+                else:
+                    await self.send_message(chat_id, "🤷 Речь не распознана.")
+                return
+
+            lang_tag = (
+                f" ({html.escape(result.language.upper())})"
+                if result.language and result.language != "unknown"
+                else ""
+            )
+
+            if len(plain_text) > TELEGRAM_DOC_THRESHOLD_CHARS:
+                doc_bytes = (plain_text + "\n").encode("utf-8")
+                preview = plain_text[:200].replace("\n", " ").strip()
+                caption = f"📝 Расшифровка{lang_tag}\n\n{preview}..."
+                await self.api_call(
+                    "sendDocument",
+                    data={
+                        "chat_id": str(chat_id),
+                        "caption": caption[:1000],
+                    },
+                    files={"document": ("transcript.txt", doc_bytes, "text/plain; charset=utf-8")},
+                    timeout=90.0,
+                )
+                await self.delete_message(chat_id, status_msg_id)
+                return
+
+            header = f"📝 <b>Расшифровка</b>{lang_tag}:\n\n"
+            escaped_full = html.escape(plain_text)
+            if len(header) + len(escaped_full) <= TELEGRAM_MAX_MESSAGE_CHARS and status_msg_id:
+                await self.edit_message(chat_id, status_msg_id, f"{header}{escaped_full}")
+                return
+
+            chunks = split_telegram_chunks(plain_text, max_len=3600)
+            await self.delete_message(chat_id, status_msg_id)
+            for idx, chunk in enumerate(chunks):
+                prefix = header if idx == 0 else ""
+                await self.send_message(chat_id, f"{prefix}{html.escape(chunk)}")
+        except Exception as exc:
+            err_msg = html.escape(str(exc) or "Не удалось расшифровать сообщение.")
+            if status_msg_id:
+                await self.edit_message(chat_id, status_msg_id, f"❌ {err_msg}")
+            else:
+                await self.send_message(chat_id, f"❌ {err_msg}")
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
     async def handle_update(self, update: dict[str, Any]) -> None:
         """Process a single Telegram update (message or callback_query)."""
         if "callback_query" in update:
@@ -380,11 +574,21 @@ class TelegramBot:
         chat_id = (msg.get("chat") or {}).get("id")
         user_id = (msg.get("from") or {}).get("id")
         text = (msg.get("text") or "").strip()
-        if not chat_id or not text:
+        voice = msg.get("voice") if isinstance(msg.get("voice"), dict) else None
+        video_note = msg.get("video_note") if isinstance(msg.get("video_note"), dict) else None
+
+        if not chat_id or (not text and not voice and not video_note):
             return
 
         if not self.is_user_allowed(user_id):
             await self.send_message(chat_id, "⛔ Доступ к этому боту ограничен администратором.")
+            return
+
+        if voice is not None:
+            await self._transcribe_voice_message(chat_id, voice, "voice")
+            return
+        if video_note is not None:
+            await self._transcribe_voice_message(chat_id, video_note, "video_note")
             return
 
         lower = text.lower()
@@ -392,7 +596,10 @@ class TelegramBot:
             await self.send_message(chat_id, HELP_TEXT)
             return
         if text.startswith("/"):
-            await self.send_message(chat_id, "Отправьте ссылку на трек/видео или напишите «Исполнитель - Название».")
+            await self.send_message(
+                chat_id,
+                "Отправьте ссылку на трек/видео, голосовое сообщение или напишите «Исполнитель - Название».",
+            )
             return
 
         found_url = extract_first_url(text)
@@ -488,7 +695,9 @@ class TelegramBot:
             await self._client.aclose()
 
 
-def create_telegram_bot_from_env() -> TelegramBot | None:
+def create_telegram_bot_from_env(
+    transcriber: WhisperTranscriber | None = None,
+) -> TelegramBot | None:
     """Create a TelegramBot instance if TELEGRAM_BOT_TOKEN is configured, else return None."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
@@ -496,4 +705,9 @@ def create_telegram_bot_from_env() -> TelegramBot | None:
         return None
     allowed = parse_allowed_users(os.getenv("TELEGRAM_ALLOWED_USERS", ""))
     web_url = os.getenv("PUBLIC_WEB_URL", DEFAULT_WEB_URL).strip() or DEFAULT_WEB_URL
-    return TelegramBot(token=token, allowed_users=allowed, web_url=web_url)
+    return TelegramBot(
+        token=token,
+        allowed_users=allowed,
+        web_url=web_url,
+        transcriber=transcriber,
+    )

@@ -1,7 +1,7 @@
 {
-  "name": "MP3 Grabber",
-  "short_name": "MP3 Grabber",
-  "description": "Скачивание музыки в MP3 с обложкой и тегами ID3v2.3 и видео YouTube в MP4 до 4K.",
+  "name": "gogaMedia",
+  "short_name": "gogaMedia",
+  "description": "Скачивание музыки в MP3 с обложкой и тегами ID3v2.3, видео в MP4 до 4K и расшифровка аудио и видео в текст.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

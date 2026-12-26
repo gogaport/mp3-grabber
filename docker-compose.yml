@@ -6,4 +6,11 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      WHISPER_MODEL_DIR: ${WHISPER_MODEL_DIR:-/data/models}
+    volumes:
+      - whisper_models:/data/models
     restart: unless-stopped
+
+volumes:
+  whisper_models:

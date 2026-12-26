@@ -139,11 +139,14 @@ def test_cover_proxy_allowlist_and_api_routes():
     health = client.get("/api/health")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
+    assert health.json()["service"] == "gogaMedia"
     assert health.json()["ffmpeg"] is True
+    assert "whisper" in health.json()
+    assert "whisper_model" in health.json()
 
     root = client.get("/")
     assert root.status_code == 200
-    assert "MP3 Grabber" in root.text
+    assert "gogaMedia" in root.text
 
     bad_proxy = client.get("/api/cover-proxy", params={"url": "https://evil.example.com/a.jpg"})
     assert bad_proxy.status_code == 400

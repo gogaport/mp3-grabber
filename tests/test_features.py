@@ -611,7 +611,7 @@ def test_telegram_bot_handlers_search_video_choice_and_callbacks(
         )
     )
     assert calls[-1][0] == "sendMessage"
-    assert "MP3 Grabber Bot" in calls[-1][1]["text"]
+    assert "gogaMedia Bot" in calls[-1][1]["text"]
 
     # 3. Track search query downloads & sends MP3 via sendAudio
     async def fake_inspect_audio(query: str):

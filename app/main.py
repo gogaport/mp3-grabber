@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import time
 from collections import deque
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urljoin
 
 import httpx
@@ -16,7 +19,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from app.bot import create_telegram_bot_from_env
@@ -45,6 +48,19 @@ from app.services import (
 )
 from app.subtitles import fetch_subtitles, inspect_subtitles
 from app.tagger import content_disposition_header, prepare_square_cover
+from app.transcribe import (
+    EXPORT_FORMATS,
+    DownloadError,
+    TranscribeJobManager,
+    TranscribeSettings,
+    WhisperTranscriber,
+    export_transcript,
+    is_whisper_available,
+    sanitize_filename,
+    transcribe_content_disposition_header,
+    validate_job_options,
+    validate_upload_filename,
+)
 
 load_dotenv()
 
@@ -53,10 +69,58 @@ STATIC_DIR = ROOT_DIR / "docs"
 MAX_UPLOAD_COVER_BYTES = 10 * 1024 * 1024
 MAX_PROXY_COVER_BYTES = 15 * 1024 * 1024
 MAX_PROXY_PREVIEW_BYTES = 8 * 1024 * 1024
+TRANSCRIBE_CHUNK_SIZE = 64 * 1024
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 RATE_LIMIT_INSPECT_PER_MIN = int(os.getenv("RATE_LIMIT_INSPECT_PER_MIN", "40"))
 RATE_LIMIT_DOWNLOAD_PER_MIN = int(os.getenv("RATE_LIMIT_DOWNLOAD_PER_MIN", "60"))
 RATE_LIMIT_VIDEO_PER_MIN = int(os.getenv("RATE_LIMIT_VIDEO_PER_MIN", "12"))
+
+transcribe_settings = TranscribeSettings.from_env()
+whisper_transcriber = WhisperTranscriber(transcribe_settings)
+transcribe_manager = TranscribeJobManager(transcribe_settings, whisper_transcriber)
+
+
+def _parse_byte_range(range_header: str, file_size: int) -> tuple[int, int]:
+    """Parse an HTTP single byte Range header, returning inclusive (start, end)."""
+    header = range_header.strip()
+    match = _RANGE_RE.match(header)
+    if not match:
+        raise ValueError("Invalid Range header")
+
+    start_str, end_str = match.groups()
+    if not start_str and not end_str:
+        raise ValueError("Empty Range header")
+
+    if not start_str:
+        suffix_len = int(end_str)
+        if suffix_len <= 0:
+            raise ValueError("Invalid suffix range")
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+        return start, end
+
+    start = int(start_str)
+    if start >= file_size:
+        raise ValueError("Range start past EOF")
+
+    end = int(end_str) if end_str else file_size - 1
+    end = min(end, file_size - 1)
+    if end < start:
+        raise ValueError("Range end before start")
+    return start, end
+
+
+def _iter_file_range(path: Path, start: int, end: int) -> Iterator[bytes]:
+    remaining = end - start + 1
+    with path.open("rb") as fh:
+        fh.seek(start)
+        while remaining > 0:
+            chunk = fh.read(min(TRANSCRIBE_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
 
 
 class SlidingWindowLimiter:
@@ -150,21 +214,27 @@ async def _fetch_safe_proxied_bytes(
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(application: FastAPI):
     cleanup_stale_temp_dirs(max_age_sec=0)
+    mgr: TranscribeJobManager = application.state.transcribe_manager
+    mgr.cleanup_stale_temp_dirs(max_age_sec=0)
 
     async def _periodic_cleanup() -> None:
         while True:
             try:
                 await asyncio.sleep(60.0)
                 cleanup_stale_temp_dirs(max_age_sec=1800.0)
+                cur_mgr: TranscribeJobManager = application.state.transcribe_manager
+                cur_mgr.cleanup_expired_jobs()
+                cur_mgr.cleanup_stale_temp_dirs(max_age_sec=float(cur_mgr.settings.job_ttl_sec))
+                cur_mgr.maybe_unload_idle_model()
             except asyncio.CancelledError:
                 break
             except Exception:
                 continue
 
     task = asyncio.create_task(_periodic_cleanup())
-    bot = create_telegram_bot_from_env()
+    bot = create_telegram_bot_from_env(transcriber=mgr.transcriber)
     bot_task: asyncio.Task[None] | None = None
     if bot is not None:
         bot_task = asyncio.create_task(bot.run_forever())
@@ -186,9 +256,13 @@ async def lifespan(_app: FastAPI):
                 pass
         if bot is not None:
             await bot.close()
+        await application.state.transcribe_manager.shutdown()
 
 
-app = FastAPI(title="MP3 Grabber", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="gogaMedia", version="2.0.0", lifespan=lifespan)
+app.state.transcribe_settings = transcribe_settings
+app.state.transcriber = whisper_transcriber
+app.state.transcribe_manager = transcribe_manager
 
 cors_origins_raw = os.getenv("CORS_ORIGINS", "*").strip()
 cors_origins = ["*"] if cors_origins_raw == "*" else [o.strip() for o in cors_origins_raw.split(",") if o.strip()]
@@ -199,7 +273,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Audio-Source", "X-Timing"],
+    expose_headers=["Content-Disposition", "Content-Range", "Accept-Ranges", "X-Audio-Source", "X-Timing"],
 )
 
 
@@ -238,12 +312,36 @@ class SubtitlesRequest(BaseModel):
     auto: bool | None = None
 
 
+class TranscribeUrlJobRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+    language: str = "auto"
+    quality: str = "fast"
+    vad_filter: bool = True
+
+
+class SegmentEditItem(BaseModel):
+    id: int = Field(..., ge=0)
+    text: str
+
+
+class SegmentPatchRequest(BaseModel):
+    segments: list[SegmentEditItem] = Field(..., min_length=1)
+
+
+def _get_transcribe_manager(request: Request) -> TranscribeJobManager:
+    return request.app.state.transcribe_manager
+
+
 @app.get("/api/health")
-async def health() -> dict:
+async def health(request: Request) -> dict:
+    mgr = _get_transcribe_manager(request)
     return {
         "status": "ok",
+        "service": "gogaMedia",
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "deno": shutil.which("deno") is not None,
+        "whisper": is_whisper_available(),
+        "whisper_model": mgr.settings.whisper_model,
         "yandex_direct": bool(os.getenv("YANDEX_MUSIC_TOKEN", "").strip()),
         "yandex_proxy": get_yandex_proxy() is not None,
         "yt_cookies": resolve_yt_cookies_file() is not None,
@@ -631,6 +729,216 @@ async def delete_mp4_job(job_id: str) -> dict:
     if not cancel_mp4_job(job_id):
         raise HTTPException(status_code=404, detail="Задача не найдена.")
     return {"status": "cancelled"}
+
+
+# ---------------------------------------------------------------------------
+# Speech-to-Text Transcription API (/api/transcribe/...)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/transcribe/config")
+async def transcribe_public_config(request: Request) -> dict[str, Any]:
+    mgr = _get_transcribe_manager(request)
+    return mgr.settings.public_config()
+
+
+@app.post("/api/transcribe/jobs/upload", status_code=202)
+async def create_transcribe_upload_job(
+    request: Request,
+    file: UploadFile = File(...),
+    language: str = Form("auto"),
+    quality: str = Form("fast"),
+    vad_filter: bool = Form(True),
+) -> dict[str, Any]:
+    mgr = _get_transcribe_manager(request)
+    rate_limiter.check("transcribe", _client_ip(request), mgr.settings.rate_limit_per_min)
+    mgr.ensure_available()
+    validate_job_options(language, quality)
+
+    original_filename = file.filename or ""
+    try:
+        _, ext = validate_upload_filename(original_filename)
+    except DownloadError as exc:
+        await file.close()
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    job_id = mgr.new_job_id()
+    work_dir = mgr.make_work_dir(job_id)
+    upload_path = work_dir / f"upload.{ext}"
+    max_bytes = mgr.settings.max_file_size_bytes
+    total_written = 0
+
+    try:
+        with upload_path.open("wb") as out:
+            while True:
+                chunk = await file.read(TRANSCRIBE_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Файл превышает максимальный размер ({mgr.settings.max_file_size_mb} МБ).",
+                    )
+                out.write(chunk)
+    except Exception:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+    finally:
+        await file.close()
+
+    if total_written == 0:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="Загруженный файл пуст.")
+
+    job = mgr.create_upload_job(
+        job_id=job_id,
+        work_dir=work_dir,
+        upload_path=upload_path,
+        original_filename=original_filename,
+        language=language,
+        quality=quality,
+        vad_filter=vad_filter,
+    )
+    return job.to_dict()
+
+
+@app.post("/api/transcribe/jobs/url", status_code=202)
+async def create_transcribe_url_job(request: Request, payload: TranscribeUrlJobRequest) -> dict[str, Any]:
+    mgr = _get_transcribe_manager(request)
+    rate_limiter.check("transcribe", _client_ip(request), mgr.settings.rate_limit_per_min)
+    job = mgr.create_url_job(
+        raw_url=payload.url,
+        language=payload.language,
+        quality=payload.quality,
+        vad_filter=payload.vad_filter,
+    )
+    return job.to_dict()
+
+
+@app.get("/api/transcribe/jobs/{job_id}")
+async def get_transcribe_job(job_id: str, request: Request) -> dict[str, Any]:
+    mgr = _get_transcribe_manager(request)
+    return mgr.get_job(job_id).to_dict()
+
+
+@app.get("/api/transcribe/jobs/{job_id}/events")
+async def stream_transcribe_job_events(job_id: str, request: Request) -> StreamingResponse:
+    mgr = _get_transcribe_manager(request)
+    mgr.get_job(job_id)  # Ensure 404 before opening SSE stream
+    return StreamingResponse(
+        mgr.subscribe(job_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/transcribe/jobs/{job_id}/audio")
+async def stream_transcribe_job_audio(job_id: str, request: Request) -> Response:
+    mgr = _get_transcribe_manager(request)
+    job = mgr.get_job(job_id)
+    if not job.playback_path or not job.playback_path.is_file():
+        raise HTTPException(status_code=404, detail="Аудиофайл ещё не готов или недоступен.")
+
+    audio_path = job.playback_path
+    file_size = audio_path.stat().st_size
+    if file_size <= 0:
+        raise HTTPException(status_code=404, detail="Аудиофайл пуст.")
+
+    range_header = request.headers.get("range")
+    if range_header:
+        try:
+            start, end = _parse_byte_range(range_header, file_size)
+        except ValueError:
+            return Response(
+                status_code=416,
+                headers={
+                    "Content-Range": f"bytes */{file_size}",
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        content_length = end - start + 1
+        return StreamingResponse(
+            _iter_file_range(audio_path, start, end),
+            status_code=206,
+            media_type=job.playback_mime,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(content_length),
+                "Cache-Control": f"private, max-age={mgr.settings.job_ttl_sec}",
+            },
+        )
+
+    return StreamingResponse(
+        _iter_file_range(audio_path, 0, file_size - 1),
+        status_code=200,
+        media_type=job.playback_mime,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Cache-Control": f"private, max-age={mgr.settings.job_ttl_sec}",
+        },
+    )
+
+
+@app.patch("/api/transcribe/jobs/{job_id}/segments")
+async def patch_transcribe_segments(
+    job_id: str,
+    payload: SegmentPatchRequest,
+    request: Request,
+) -> dict[str, Any]:
+    mgr = _get_transcribe_manager(request)
+    updates = [{"id": item.id, "text": item.text} for item in payload.segments]
+    segments = mgr.update_segments(job_id, updates)
+    return {"id": job_id, "segments": segments}
+
+
+@app.get("/api/transcribe/jobs/{job_id}/export")
+async def export_transcribe_job(
+    job_id: str,
+    request: Request,
+    format: str = Query("txt", alias="format"),
+) -> Response:
+    mgr = _get_transcribe_manager(request)
+    job = mgr.get_job(job_id)
+    if format.strip().lower() not in EXPORT_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Неподдерживаемый формат экспорта: {format}. Доступны: {', '.join(EXPORT_FORMATS)}.",
+        )
+    if job.status not in ("done", "transcribing") and not job.segments:
+        raise HTTPException(status_code=409, detail="Расшифровка ещё не завершена.")
+
+    content, media_type, ext = export_transcript(
+        format,
+        job.segments,
+        title=job.title,
+        language=job.language_detected or job.language_requested,
+        duration=job.duration or 0.0,
+        language_probability=job.language_probability,
+    )
+    suffix = "_timestamps" if format.strip().lower() == "txt_ts" else ""
+    filename = f"{sanitize_filename(job.title)}{suffix}.{ext}"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": transcribe_content_disposition_header(filename),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.delete("/api/transcribe/jobs/{job_id}")
+async def delete_transcribe_job(job_id: str, request: Request) -> dict[str, Any]:
+    mgr = _get_transcribe_manager(request)
+    await mgr.delete_job(job_id)
+    return {"deleted": True, "id": job_id}
 
 
 if STATIC_DIR.is_dir():

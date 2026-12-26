@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MP3 Grabber — Скачать музыку в MP3 и видео в MP4</title>
-  <meta name="description" content="Скачивайте треки в MP3 с обложкой, текстом и тегами, а также видео в MP4 с YouTube (до 4K), TikTok, Instagram Reels, X, Reddit, Pinterest, Twitch и VK." />
+  <title>gogaMedia — Музыка MP3, Видео MP4 и Расшифровка речи</title>
+  <meta name="description" content="Скачивайте треки в MP3 с обложкой, текстом и тегами, видео в MP4 с YouTube (до 4K), TikTok, Reels, X, Reddit и VK, а также расшифровывайте аудио, голосовые и видео в текст." />
   <meta name="theme-color" content="#0d1015" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="apple-touch-icon" href="icon-192.png" />
@@ -25,17 +25,17 @@
             <circle cx="17.5" cy="16.5" r="2.5" stroke="currentColor" stroke-width="2"/>
           </svg>
         </span>
-        <span class="brand-name">MP3 Grabber</span>
+        <span class="brand-name">gogaMedia</span>
       </div>
     </header>
 
     <main class="workspace">
       <section class="hero">
-        <h1>Скачать музыку и видео по ссылке</h1>
-        <p class="subtitle">Треки в MP3 с обложкой, текстом и тегами <code>Исполнитель – Название</code> · Видео в MP4 с YouTube, TikTok, Reels, X, Reddit и VK</p>
+        <h1>Музыка, видео и расшифровка речи</h1>
+        <p class="subtitle">Треки в MP3 с обложкой и тегами <code>Исполнитель – Название</code> · Видео в MP4 с YouTube, TikTok, Reels и VK · Приватная расшифровка аудио и видео в текст</p>
       </section>
 
-      <section class="panel" aria-label="Загрузка по ссылке">
+      <section class="panel" id="mainInputPanel" aria-label="Рабочая область gogaMedia">
         <div class="mode-switch" role="tablist" aria-label="Режим работы">
           <button type="button" id="modeAudioBtn" class="mode-tab active" role="tab" aria-selected="true" data-mode="audio">
             Музыка · MP3
@@ -43,53 +43,220 @@
           <button type="button" id="modeVideoBtn" class="mode-tab" role="tab" aria-selected="false" data-mode="video">
             Видео · MP4
           </button>
+          <button type="button" id="modeTranscribeBtn" class="mode-tab" role="tab" aria-selected="false" data-mode="transcribe">
+            Расшифровка
+          </button>
         </div>
 
-        <form id="inspectForm" class="url-form" novalidate>
-          <div class="url-input-wrap">
-            <input
-              type="text"
-              id="urlInput"
-              name="url"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="Ссылка на трек, плейлист, ролик или «Исполнитель – Название»..."
-              aria-label="Ссылка на трек, плейлист, видео или название трека"
-              required
-            />
-            <span id="detectedBadge" class="detected-badge hidden"></span>
-            <button type="button" id="pasteBtn" class="icon-btn" title="Вставить из буфера обмена" aria-label="Вставить из буфера">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.8"/>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" stroke="currentColor" stroke-width="1.8"/>
+        <div id="grabberPane">
+          <form id="inspectForm" class="url-form" novalidate>
+            <div class="url-input-wrap">
+              <input
+                type="text"
+                id="urlInput"
+                name="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Ссылка на трек, плейлист, ролик или «Исполнитель – Название»..."
+                aria-label="Ссылка на трек, плейлист, видео или название трека"
+                required
+              />
+              <span id="detectedBadge" class="detected-badge hidden"></span>
+              <button type="button" id="pasteBtn" class="icon-btn" title="Вставить из буфера обмена" aria-label="Вставить из буфера">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                  <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" stroke="currentColor" stroke-width="1.8"/>
+                </svg>
+              </button>
+            </div>
+            <button type="submit" id="inspectBtn" class="btn-primary">
+              <span class="btn-label">Найти</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </form>
+
+          <div id="supportedServices" class="service-list" aria-label="Поддерживаемые сервисы">
+            <span>Spotify</span>
+            <span>Яндекс Музыка</span>
+            <span>YouTube Music</span>
+            <span>SoundCloud</span>
+            <span>Apple Music</span>
+            <span>Deezer</span>
+            <span>TikTok / Reels</span>
+          </div>
+
+          <div id="historySection" class="history-section hidden" aria-label="Недавние запросы">
+            <div class="history-head">
+              <span class="history-label">Недавние</span>
+              <button type="button" id="clearHistoryBtn" class="history-clear">Очистить</button>
+            </div>
+            <div id="historyList" class="history-list"></div>
+          </div>
+
+          <div id="errorBox" class="error-box hidden" role="alert"></div>
+        </div>
+
+        <!-- TRANSCRIBE INPUT PANE -->
+        <div id="transcribePane" class="tr-pane hidden" aria-label="Расшифровка речи в текст">
+          <div class="tr-subtabs" role="tablist" aria-label="Источник аудио для расшифровки">
+            <button type="button" id="trTabFile" class="tr-subtab active" role="tab" aria-selected="true" data-tr-tab="file">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
+              <span>Файл</span>
+            </button>
+            <button type="button" id="trTabUrl" class="tr-subtab" role="tab" aria-selected="false" data-tr-tab="url">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Ссылка</span>
+            </button>
+            <button type="button" id="trTabMic" class="tr-subtab" role="tab" aria-selected="false" data-tr-tab="mic">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="12" rx="3" stroke="currentColor" stroke-width="2"/>
+                <path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+              <span>Микрофон</span>
             </button>
           </div>
-          <button type="submit" id="inspectBtn" class="btn-primary">
-            <span class="btn-label">Найти</span>
-            <span class="spinner hidden" aria-hidden="true"></span>
-          </button>
-        </form>
 
-        <div id="supportedServices" class="service-list" aria-label="Поддерживаемые сервисы">
-          <span>Spotify</span>
-          <span>Яндекс Музыка</span>
-          <span>YouTube Music</span>
-          <span>SoundCloud</span>
-          <span>Apple Music</span>
-          <span>Deezer</span>
-          <span>TikTok / Reels</span>
-        </div>
+          <!-- Sub-tab 1: File -->
+          <div id="trPaneFile" class="tr-subpane">
+            <div id="trDropzone" class="tr-dropzone" tabindex="0" role="button" aria-label="Выберите или перетащите аудио или видео файл">
+              <input
+                type="file"
+                id="trFileInput"
+                class="hidden"
+                accept=".mp3,.wav,.m4a,.ogg,.opus,.flac,.aac,.webm,.mp4,.mkv,.mov,.amr,.3gp,audio/*,video/*"
+              />
+              <div class="tr-dropzone-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                  <path d="M12 16V4m0 0-4 4m4-4 4 4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="tr-dropzone-title">Перетащите файл сюда или нажмите для выбора</div>
+              <div id="trDropzoneHint" class="tr-dropzone-hint">
+                MP3, WAV, M4A, Telegram-голосовые (.ogg / .opus), MP4, MOV, WebM · до 200 МБ
+              </div>
+            </div>
 
-        <div id="historySection" class="history-section hidden" aria-label="Недавние запросы">
-          <div class="history-head">
-            <span class="history-label">Недавние</span>
-            <button type="button" id="clearHistoryBtn" class="history-clear">Очистить</button>
+            <div id="trSelectedFileChip" class="tr-selected-file hidden">
+              <div class="tr-selected-file-info">
+                <span id="trSelectedFileExt" class="tr-file-badge">OGG</span>
+                <div class="tr-selected-file-text">
+                  <div id="trSelectedFileName" class="tr-selected-file-name">voice.ogg</div>
+                  <div id="trSelectedFileSize" class="tr-selected-file-meta">1.4 MB</div>
+                </div>
+              </div>
+              <button type="button" id="trClearFileBtn" class="icon-btn" title="Убрать файл" aria-label="Убрать файл">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                  <path d="M18 6 6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
           </div>
-          <div id="historyList" class="history-list"></div>
-        </div>
 
-        <div id="errorBox" class="error-box hidden" role="alert"></div>
+          <!-- Sub-tab 2: URL -->
+          <div id="trPaneUrl" class="tr-subpane hidden">
+            <div class="url-input-wrap">
+              <input
+                type="url"
+                id="trUrlInput"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="https://youtube.com/watch?v=... или Shorts, Reels, TikTok, подкаст, прямая ссылка"
+                aria-label="Ссылка на видео или аудио для расшифровки"
+              />
+              <span id="trPlatformBadge" class="detected-badge hidden"></span>
+              <button type="button" id="trPasteUrlBtn" class="icon-btn" title="Вставить из буфера обмена" aria-label="Вставить ссылку из буфера">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                  <rect x="9" y="9" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" stroke="currentColor" stroke-width="1.8"/>
+                </svg>
+              </button>
+            </div>
+            <div class="service-list" aria-label="Поддерживаемые источники">
+              <span>YouTube / Shorts</span>
+              <span>Instagram Reels</span>
+              <span>TikTok</span>
+              <span>X / Twitter</span>
+              <span>Reddit</span>
+              <span>Twitch</span>
+              <span>Прямые ссылки</span>
+            </div>
+          </div>
+
+          <!-- Sub-tab 3: Microphone -->
+          <div id="trPaneMic" class="tr-subpane hidden">
+            <div class="tr-mic-card">
+              <canvas id="trMicVisualizer" class="tr-mic-canvas" width="640" height="72" aria-hidden="true"></canvas>
+              <div class="tr-mic-footer">
+                <div class="tr-mic-status">
+                  <span id="trRecDot" class="tr-rec-dot"></span>
+                  <span id="trMicTimer" class="tr-mic-timer">00:00</span>
+                  <span id="trMicStateLabel" class="tr-mic-state-label">Нажмите, чтобы начать запись</span>
+                </div>
+                <div class="tr-mic-actions">
+                  <button type="button" id="trMicDiscardBtn" class="btn-ghost btn-sm hidden">Сбросить</button>
+                  <button type="button" id="trMicToggleBtn" class="tr-btn-rec">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="9" y="2" width="6" height="12" rx="3" fill="currentColor"/>
+                      <path d="M5 10a7 7 0 0 0 14 0M12 17v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    </svg>
+                    <span id="trMicBtnLabel">Записать</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Compact Options Bar -->
+          <div class="tr-options-bar">
+            <label class="tr-option-group">
+              <span class="tr-option-label">Язык</span>
+              <select id="trLanguageSelect" class="tr-select" aria-label="Язык речи">
+                <option value="auto">Авто</option>
+                <option value="ru">Русский</option>
+                <option value="en">Английский</option>
+                <option value="uk">Украинский</option>
+                <option value="es">Испанский</option>
+                <option value="de">Немецкий</option>
+                <option value="fr">Французский</option>
+                <option value="it">Итальянский</option>
+                <option value="pt">Португальский</option>
+                <option value="pl">Польский</option>
+                <option value="tr">Турецкий</option>
+                <option value="zh">Китайский</option>
+                <option value="ja">Японский</option>
+                <option value="ko">Корейский</option>
+              </select>
+            </label>
+
+            <div class="tr-option-group">
+              <span class="tr-option-label">Качество</span>
+              <div class="tr-segmented" role="group" aria-label="Режим качества расшифровки">
+                <button type="button" id="trQualFast" class="tr-seg-btn active" data-tr-quality="fast">Быстро</button>
+                <button type="button" id="trQualAccurate" class="tr-seg-btn" data-tr-quality="accurate">Точно</button>
+              </div>
+            </div>
+
+            <label class="inline-check tr-vad-check">
+              <input type="checkbox" id="trVadCheckbox" checked />
+              <span>Фильтр тишины (VAD)</span>
+            </label>
+          </div>
+
+          <div class="tr-submit-row">
+            <button type="button" id="trStartBtn" class="btn-primary btn-lg">
+              <span class="btn-label">Расшифровать</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </div>
+
+          <div id="trErrorBox" class="error-box hidden" role="alert"></div>
+        </div>
       </section>
 
       <!-- AUDIO PREVIEW + TAG EDITOR -->
@@ -455,8 +622,135 @@
         </div>
         <div id="videoStatus" class="status-line hidden" role="status"></div>
       </section>
+
+      <!-- TRANSCRIBE LIVE PROGRESS -->
+      <section id="trProgressPanel" class="panel result-panel hidden" aria-live="polite" aria-label="Прогресс расшифровки">
+        <div class="tr-progress-head">
+          <div class="tr-progress-title-wrap">
+            <span id="trProgressDot" class="tr-pulse-dot"></span>
+            <div class="tr-progress-text-col">
+              <div id="trProgressTitle" class="tr-progress-title">Обработка...</div>
+              <div id="trProgressSub" class="tr-progress-sub">Подготовка задачи</div>
+            </div>
+          </div>
+          <div class="tr-progress-right">
+            <span id="trProgressPct" class="tr-progress-pct">0%</span>
+            <button type="button" id="trCancelJobBtn" class="btn-ghost btn-sm tr-btn-danger">Отмена</button>
+          </div>
+        </div>
+
+        <div class="tr-stage-steps" id="trStageSteps">
+          <div class="tr-stage-step" data-tr-stage="downloading">
+            <span class="tr-stage-num">1</span>
+            <span>Загрузка</span>
+          </div>
+          <div class="tr-stage-line"></div>
+          <div class="tr-stage-step" data-tr-stage="preparing">
+            <span class="tr-stage-num">2</span>
+            <span>Подготовка аудио</span>
+          </div>
+          <div class="tr-stage-line"></div>
+          <div class="tr-stage-step" data-tr-stage="transcribing">
+            <span class="tr-stage-num">3</span>
+            <span>Распознавание</span>
+          </div>
+        </div>
+
+        <div class="col-progress-track">
+          <div id="trProgressFill" class="col-progress-fill" style="width: 0%"></div>
+        </div>
+      </section>
+
+      <!-- TRANSCRIBE RESULT WORKSPACE -->
+      <section id="trResultPanel" class="panel result-panel hidden" aria-label="Результат расшифровки">
+        <div class="tr-result-head">
+          <div class="tr-result-meta">
+            <h2 id="trResultTitle" class="tr-result-title">Расшифровка</h2>
+            <div class="tr-meta-badges">
+              <span id="trBadgeLang" class="meta-pill hidden"></span>
+              <span id="trBadgeDuration" class="meta-pill hidden"></span>
+              <span id="trBadgeWords" class="meta-pill">0 слов</span>
+              <span id="trBadgeLive" class="meta-pill meta-pill-accent hidden">В эфире</span>
+            </div>
+          </div>
+          <div class="tr-result-actions">
+            <button type="button" id="trNewJobBtn" class="btn-ghost btn-sm">Новая</button>
+            <button type="button" id="trDeleteJobBtn" class="btn-ghost btn-sm tr-btn-danger" title="Удалить аудио и расшифровку с сервера">Удалить</button>
+          </div>
+        </div>
+
+        <!-- Synchronized Audio Player -->
+        <div id="trAudioPlayer" class="tr-audio-player hidden">
+          <audio id="trAudioElement" preload="metadata"></audio>
+          <button type="button" id="trPlayPauseBtn" class="tr-play-btn" aria-label="Воспроизвести / Пауза">
+            <svg class="tr-icon-play" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M7 5v14l12-7z"/>
+            </svg>
+            <svg class="tr-icon-pause hidden" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="6" y="5" width="4" height="14" rx="1"/>
+              <rect x="14" y="5" width="4" height="14" rx="1"/>
+            </svg>
+          </button>
+          <span id="trPlayerCurrent" class="tr-player-time">00:00</span>
+          <input type="range" id="trPlayerSeek" class="tr-player-seek" min="0" max="100" step="0.1" value="0" aria-label="Перемотка аудио" />
+          <span id="trPlayerDuration" class="tr-player-time">00:00</span>
+          <button type="button" id="trSpeedBtn" class="tr-speed-btn" title="Скорость воспроизведения">1×</button>
+        </div>
+
+        <!-- Search + Copy + Export Toolbar -->
+        <div class="tr-toolbar">
+          <div class="tr-search-box">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/>
+              <path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <input
+              type="text"
+              id="trSearchInput"
+              placeholder="Поиск по тексту..."
+              autocomplete="off"
+              aria-label="Поиск по расшифровке"
+            />
+            <span id="trSearchCount" class="tr-search-count hidden">0 / 0</span>
+            <button type="button" id="trSearchPrev" class="tr-search-nav hidden" aria-label="Предыдущее совпадение">↑</button>
+            <button type="button" id="trSearchNext" class="tr-search-nav hidden" aria-label="Следующее совпадение">↓</button>
+            <button type="button" id="trSearchClear" class="tr-search-nav hidden" aria-label="Очистить поиск">×</button>
+          </div>
+
+          <div class="tr-export-bar">
+            <div class="tr-copy-group">
+              <button type="button" id="trCopyPlainBtn" class="btn-ghost btn-xs">Копировать</button>
+              <button type="button" id="trCopyTsBtn" class="btn-ghost btn-xs" title="Копировать с таймкодами">[00:00]</button>
+            </div>
+            <div class="tr-export-group">
+              <button type="button" class="tr-export-btn" data-tr-export="txt">.txt</button>
+              <button type="button" class="tr-export-btn" data-tr-export="srt">.srt</button>
+              <button type="button" class="tr-export-btn" data-tr-export="vtt">.vtt</button>
+              <button type="button" class="tr-export-btn" data-tr-export="md">.md</button>
+              <button type="button" class="tr-export-btn" data-tr-export="json">.json</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="tr-edit-hint">
+          Нажмите на таймкод, чтобы перейти к моменту в аудио, или кликните по тексту для редактирования.
+        </div>
+
+        <div id="trSegmentsList" class="tr-segments-list" role="list"></div>
+        <div id="trSegmentsEmpty" class="tr-segments-empty hidden">
+          Речь не обнаружена. Попробуйте отключить фильтр тишины (VAD).
+        </div>
+      </section>
     </main>
+
+    <footer class="app-footer">
+      <span>gogaMedia</span>
+      <span aria-hidden="true">·</span>
+      <span>Приватно · временные файлы удаляются автоматически</span>
+    </footer>
   </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>
 </body>
