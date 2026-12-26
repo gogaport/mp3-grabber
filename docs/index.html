@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MP3 Grabber — Скачать музыку в MP3 и видео с YouTube в MP4</title>
-  <meta name="description" content="Скачивайте треки в MP3 из Spotify, Яндекс Музыки, YouTube Music и SoundCloud с обложкой и правильными тегами, а также видео с YouTube в MP4 до 4K." />
+  <title>MP3 Grabber — Скачать музыку в MP3 и видео в MP4</title>
+  <meta name="description" content="Скачивайте треки в MP3 с обложкой, текстом и тегами, а также видео в MP4 с YouTube (до 4K), TikTok, Instagram Reels, X, Reddit, Pinterest, Twitch и VK." />
   <meta name="theme-color" content="#0d1015" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="apple-touch-icon" href="icon-192.png" />
@@ -32,7 +32,7 @@
     <main class="workspace">
       <section class="hero">
         <h1>Скачать музыку и видео по ссылке</h1>
-        <p class="subtitle">Треки в MP3 с обложкой и тегами <code>Исполнитель – Название</code> и видео с YouTube в MP4 до 4K</p>
+        <p class="subtitle">Треки в MP3 с обложкой, текстом и тегами <code>Исполнитель – Название</code> · Видео в MP4 с YouTube, TikTok, Reels, X, Reddit и VK</p>
       </section>
 
       <section class="panel" aria-label="Загрузка по ссылке">
@@ -41,7 +41,7 @@
             Музыка · MP3
           </button>
           <button type="button" id="modeVideoBtn" class="mode-tab" role="tab" aria-selected="false" data-mode="video">
-            YouTube · MP4
+            Видео · MP4
           </button>
         </div>
 
@@ -53,7 +53,7 @@
               name="url"
               autocomplete="off"
               spellcheck="false"
-              placeholder="Ссылка на трек/плейлист или «Исполнитель – Название»..."
+              placeholder="Ссылка на трек, плейлист, ролик или «Исполнитель – Название»..."
               aria-label="Ссылка на трек, плейлист, видео или название трека"
               required
             />
@@ -78,6 +78,7 @@
           <span>SoundCloud</span>
           <span>Apple Music</span>
           <span>Deezer</span>
+          <span>TikTok / Reels</span>
         </div>
 
         <div id="historySection" class="history-section hidden" aria-label="Недавние запросы">
@@ -196,6 +197,94 @@
             <span id="customCoverName" class="muted-note"></span>
           </div>
 
+          <!-- COLLAPSIBLE TRIM & AUDIO FX -->
+          <details id="audioEditDetails" class="collapsible-panel">
+            <summary class="collapsible-summary">
+              <span class="collapsible-title">Обрезка и эффекты</span>
+              <span class="collapsible-right">
+                <span id="audioEditBadge" class="meta-pill meta-pill-accent hidden">Активно</span>
+                <svg class="collapsible-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+            </summary>
+            <div class="collapsible-body">
+              <div class="trim-grid">
+                <label class="field">
+                  <span>От <em class="optional">(сек или ММ:СС)</em></span>
+                  <div class="trim-input-row">
+                    <input type="text" id="audioTrimStart" placeholder="0:00" inputmode="decimal" />
+                    <button type="button" id="audioTrimStartFromPlayer" class="btn-ghost btn-xs" title="Подставить текущее время плеера">Из плеера</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>До <em class="optional">(сек или ММ:СС)</em></span>
+                  <div class="trim-input-row">
+                    <input type="text" id="audioTrimEnd" placeholder="конец" inputmode="decimal" />
+                    <button type="button" id="audioTrimEndFromPlayer" class="btn-ghost btn-xs" title="Подставить текущее время плеера">Из плеера</button>
+                  </div>
+                </label>
+              </div>
+
+              <div class="fx-row">
+                <label class="field fx-select-field">
+                  <span>Аудио-эффект</span>
+                  <select id="audioFxSelect">
+                    <option value="none" selected>Без эффектов</option>
+                    <option value="loudnorm">Громкость · Loudnorm (-14 LUFS)</option>
+                    <option value="slowed">Slowed + Reverb (0.85×)</option>
+                    <option value="nightcore">Nightcore (1.2×)</option>
+                    <option value="custom">Своя скорость (0.5×–2.0×)</option>
+                  </select>
+                </label>
+                <div id="audioSpeedWrap" class="field speed-field hidden">
+                  <span>Скорость: <strong id="audioSpeedValue">1.00×</strong></span>
+                  <input type="range" id="audioSpeedInput" min="0.5" max="2.0" step="0.05" value="1.0" />
+                </div>
+              </div>
+
+              <div class="collapsible-footer">
+                <button type="button" id="resetAudioEditBtn" class="btn-ghost btn-xs">Сбросить обрезку и эффекты</button>
+              </div>
+            </div>
+          </details>
+
+          <!-- COLLAPSIBLE LYRICS (LRCLIB) -->
+          <details id="lyricsDetails" class="collapsible-panel">
+            <summary class="collapsible-summary">
+              <span class="collapsible-title">Текст песни (LRCLIB)</span>
+              <span class="collapsible-right">
+                <span id="lyricsBadge" class="meta-pill meta-pill-accent">Авто · ВКЛ</span>
+                <svg class="collapsible-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+            </summary>
+            <div class="collapsible-body">
+              <div class="lyrics-toolbar">
+                <label class="inline-check">
+                  <input type="checkbox" id="autoLyricsToggle" checked />
+                  <span>Автоматически вшивать текст в ID3-теги</span>
+                </label>
+                <div class="lyrics-actions">
+                  <button type="button" id="fetchLyricsBtn" class="btn-ghost btn-xs">
+                    <span class="btn-label">Найти текст</span>
+                    <span class="spinner hidden" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" id="copyLyricsBtn" class="btn-ghost btn-xs hidden">Копировать</button>
+                  <button type="button" id="downloadLrcBtn" class="btn-ghost btn-xs hidden">Скачать .lrc</button>
+                </div>
+              </div>
+              <textarea
+                id="lyricsTextarea"
+                class="lyrics-textarea"
+                rows="5"
+                placeholder="Нажмите «Найти текст» для предпросмотра из LRCLIB или вставьте свой текст / LRC-таймкоды..."
+              ></textarea>
+              <div id="lyricsStatus" class="status-line hidden" role="status"></div>
+            </div>
+          </details>
+
           <div class="download-bar">
             <div class="filename-preview">
               <span class="filename-label">Файл:</span>
@@ -261,7 +350,12 @@
       </section>
 
       <!-- VIDEO PREVIEW + QUALITY PICKER -->
-      <section id="videoResult" class="panel result-panel hidden" aria-label="Выбор качества и скачивание YouTube MP4">
+      <section id="videoResult" class="panel result-panel hidden" aria-label="Выбор качества и скачивание MP4">
+        <div class="section-head">
+          <span class="section-label">Видео · MP4</span>
+          <span id="videoServiceTag" class="meta-pill">YouTube</span>
+        </div>
+
         <div class="video-card">
           <div class="video-thumb-wrap">
             <img id="videoThumbImg" class="video-thumb" alt="Превью видео" />
@@ -277,6 +371,63 @@
           <span class="section-label">Качество MP4</span>
           <div id="qualityGrid" class="quality-grid" role="radiogroup" aria-label="Качество видео"></div>
         </div>
+
+        <!-- COLLAPSIBLE VIDEO TRIM -->
+        <details id="videoTrimDetails" class="collapsible-panel">
+          <summary class="collapsible-summary">
+            <span class="collapsible-title">Обрезка видео (таймкод)</span>
+            <span class="collapsible-right">
+              <span id="videoTrimBadge" class="meta-pill meta-pill-accent hidden">Активно</span>
+              <svg class="collapsible-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+          </summary>
+          <div class="collapsible-body">
+            <div class="trim-grid">
+              <label class="field">
+                <span>От <em class="optional">(сек или ММ:СС)</em></span>
+                <input type="text" id="videoTrimStart" placeholder="0:00" inputmode="decimal" />
+              </label>
+              <label class="field">
+                <span>До <em class="optional">(сек или ММ:СС)</em></span>
+                <input type="text" id="videoTrimEnd" placeholder="конец" inputmode="decimal" />
+              </label>
+            </div>
+            <div class="collapsible-footer">
+              <button type="button" id="resetVideoTrimBtn" class="btn-ghost btn-xs">Сбросить обрезку</button>
+            </div>
+          </div>
+        </details>
+
+        <!-- COLLAPSIBLE YOUTUBE SUBTITLES / TRANSCRIPT -->
+        <details id="videoSubsDetails" class="collapsible-panel hidden">
+          <summary class="collapsible-summary">
+            <span class="collapsible-title">Субтитры / Текст</span>
+            <span class="collapsible-right">
+              <span id="videoSubsBadge" class="meta-pill hidden"></span>
+              <svg class="collapsible-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+          </summary>
+          <div class="collapsible-body">
+            <div class="subs-toolbar">
+              <button type="button" id="loadSubsBtn" class="btn-ghost btn-sm">
+                <span class="btn-label">Загрузить субтитры</span>
+                <span class="spinner hidden" aria-hidden="true"></span>
+              </button>
+              <select id="subLangSelect" class="sub-lang-select hidden" aria-label="Язык субтитров"></select>
+              <div id="subsActions" class="subs-actions hidden">
+                <button type="button" id="copySubsBtn" class="btn-ghost btn-xs">Копировать</button>
+                <button type="button" id="downloadSubTxtBtn" class="btn-ghost btn-xs">Скачать .txt</button>
+                <button type="button" id="downloadSubSrtBtn" class="btn-ghost btn-xs">Скачать .srt</button>
+              </div>
+            </div>
+            <div id="subsStatus" class="status-line hidden" role="status"></div>
+            <pre id="subsPreview" class="subs-preview hidden"></pre>
+          </div>
+        </details>
 
         <div id="videoProgressWrap" class="video-progress hidden">
           <div class="col-progress-track">

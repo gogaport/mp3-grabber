@@ -5,8 +5,10 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
-from mutagen.id3 import APIC, ID3, TALB, TIT2, TPE1, TPE2, ID3NoHeaderError
+from mutagen.id3 import APIC, ID3, SYLT, TALB, TIT2, TPE1, TPE2, USLT, ID3NoHeaderError
 from PIL import Image, ImageOps
+
+from app.lyrics import has_lrc_timestamps, lrc_to_plain, parse_lrc_timestamps
 
 INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 MULTISPACE_RE = re.compile(r"\s+")
@@ -51,8 +53,10 @@ def tag_mp3(
     artist: str,
     album: str = "",
     cover_bytes: bytes | None = None,
+    plain_lyrics: str = "",
+    synced_lyrics: str = "",
 ) -> None:
-    """Write clean ID3v2.3 tags (UTF-16 + square JPEG cover) for maximum Telegram compatibility."""
+    """Write clean ID3v2.3 tags (UTF-16 + square JPEG cover + optional USLT/SYLT lyrics) for Telegram compatibility."""
     try:
         tags = ID3(str(mp3_path))
         tags.delete()
@@ -71,6 +75,31 @@ def tag_mp3(
         tags.add(TPE2(encoding=1, text=[clean_artist]))
     if clean_album:
         tags.add(TALB(encoding=1, text=[clean_album]))
+
+    # Lyrics: embed SYLT (synced) if LRC timestamps are present, and USLT (plain) for universal player display.
+    raw_synced = (synced_lyrics or "").strip()
+    raw_plain = (plain_lyrics or "").strip()
+    if not raw_synced and raw_plain and has_lrc_timestamps(raw_plain):
+        raw_synced = raw_plain
+        raw_plain = lrc_to_plain(raw_plain)
+    if raw_synced and not raw_plain:
+        raw_plain = lrc_to_plain(raw_synced)
+
+    if raw_plain:
+        tags.add(USLT(encoding=1, lang="xxx", desc="", text=raw_plain))
+    if raw_synced:
+        sylt_entries = parse_lrc_timestamps(raw_synced)
+        if sylt_entries:
+            tags.add(
+                SYLT(
+                    encoding=1,
+                    lang="xxx",
+                    format=2,  # absolute time in milliseconds
+                    type=1,  # lyrics
+                    desc="",
+                    text=sylt_entries,
+                )
+            )
 
     if cover_bytes:
         try:

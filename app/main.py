@@ -19,6 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
+from app.bot import create_telegram_bot_from_env
+from app.lyrics import fetch_lyrics
 from app.media import (
     await_prefetched_preview_path,
     cancel_mp4_job,
@@ -41,6 +43,7 @@ from app.services import (
     resolve_yt_cookies_file,
     validate_url,
 )
+from app.subtitles import fetch_subtitles, inspect_subtitles
 from app.tagger import content_disposition_header, prepare_square_cover
 
 load_dotenv()
@@ -161,17 +164,31 @@ async def lifespan(_app: FastAPI):
                 continue
 
     task = asyncio.create_task(_periodic_cleanup())
+    bot = create_telegram_bot_from_env()
+    bot_task: asyncio.Task[None] | None = None
+    if bot is not None:
+        bot_task = asyncio.create_task(bot.run_forever())
+
     try:
         yield
     finally:
         task.cancel()
+        if bot_task is not None:
+            bot_task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
+        if bot_task is not None:
+            try:
+                await bot_task
+            except asyncio.CancelledError:
+                pass
+        if bot is not None:
+            await bot.close()
 
 
-app = FastAPI(title="MP3 Grabber", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="MP3 Grabber", version="1.2.0", lifespan=lifespan)
 
 cors_origins_raw = os.getenv("CORS_ORIGINS", "*").strip()
 cors_origins = ["*"] if cors_origins_raw == "*" else [o.strip() for o in cors_origins_raw.split(",") if o.strip()]
@@ -202,6 +219,23 @@ class PrefetchRequest(BaseModel):
 class VideoDownloadRequest(BaseModel):
     url: str
     quality: int = 1080
+    start_sec: str | float | None = None
+    end_sec: str | float | None = None
+
+
+class LyricsRequest(BaseModel):
+    artist: str = ""
+    title: str = ""
+    album: str = ""
+    duration: int | None = None
+
+
+class SubtitlesRequest(BaseModel):
+    url: str
+    action: str = "list"  # "list" | "fetch"
+    lang: str = ""
+    format: str = "txt"  # "txt" | "srt"
+    auto: bool | None = None
 
 
 @app.get("/api/health")
@@ -216,6 +250,7 @@ async def health() -> dict:
         "spotify_api": bool(
             os.getenv("SPOTIFY_CLIENT_ID", "").strip() and os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
         ),
+        "telegram_bot": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
     }
 
 
@@ -374,6 +409,37 @@ async def stream_prefetched_preview(url: str = Query(...)) -> FileResponse:
     )
 
 
+@app.post("/api/lyrics")
+async def api_lyrics(payload: LyricsRequest, request: Request) -> dict:
+    rate_limiter.check("inspect", _client_ip(request), RATE_LIMIT_INSPECT_PER_MIN)
+    return await fetch_lyrics(
+        artist=payload.artist[:200],
+        title=payload.title[:200],
+        album=payload.album[:200],
+        duration=payload.duration,
+        timeout=5.0,
+    )
+
+
+@app.post("/api/subtitles")
+async def api_subtitles(payload: SubtitlesRequest, request: Request) -> dict:
+    rate_limiter.check("inspect", _client_ip(request), RATE_LIMIT_INSPECT_PER_MIN)
+    try:
+        action = (payload.action or "list").strip().lower()
+        if action == "fetch" or (payload.lang.strip() and action != "list"):
+            return await fetch_subtitles(
+                payload.url,
+                lang=payload.lang,
+                fmt=payload.format,
+                auto=payload.auto,
+            )
+        return await inspect_subtitles(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка загрузки субтитров: {exc}") from exc
+
+
 @app.post("/api/download/mp3")
 async def api_download_mp3(
     request: Request,
@@ -386,6 +452,13 @@ async def api_download_mp3(
     track_id: str = Form(""),
     duration: int | None = Form(None),
     bitrate: int = Form(320),
+    start_sec: str = Form(""),
+    end_sec: str = Form(""),
+    audio_fx: str = Form("none"),
+    speed: str = Form(""),
+    auto_lyrics: bool = Form(True),
+    lyrics_text: str = Form(""),
+    synced_lyrics: str = Form(""),
     cover_file: UploadFile | None = File(None),
 ) -> FileResponse:
     rate_limiter.check("download_mp3", _client_ip(request), RATE_LIMIT_DOWNLOAD_PER_MIN)
@@ -404,9 +477,18 @@ async def api_download_mp3(
                     detail="Файл обложки не похож на корректное изображение (нужен JPEG, PNG или WebP).",
                 ) from exc
 
+    parsed_speed: float | None = None
+    if speed.strip():
+        try:
+            parsed_speed = float(speed.strip().replace(",", "."))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Скорость должна быть числом от 0.5 до 2.0.") from exc
+
     title = title[:200]
     artist = artist[:200]
     album = album[:200]
+    lyrics_text = lyrics_text[:100_000]
+    synced_lyrics = synced_lyrics[:100_000]
 
     try:
         tmp_dir, mp3_path, filename, audio_origin, timing = await download_tagged_mp3(
@@ -420,6 +502,13 @@ async def api_download_mp3(
             duration=duration,
             bitrate=bitrate,
             custom_cover_bytes=custom_cover_bytes,
+            start_sec=start_sec or None,
+            end_sec=end_sec or None,
+            audio_fx=audio_fx,
+            speed=parsed_speed,
+            auto_lyrics=auto_lyrics,
+            lyrics_text=lyrics_text,
+            synced_lyrics=synced_lyrics,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -442,7 +531,12 @@ async def api_download_mp3(
 async def api_download_mp4(payload: VideoDownloadRequest, request: Request) -> FileResponse:
     rate_limiter.check("download_mp4", _client_ip(request), RATE_LIMIT_VIDEO_PER_MIN)
     try:
-        tmp_dir, mp4_path, filename = await download_youtube_mp4(payload.url, payload.quality)
+        tmp_dir, mp4_path, filename = await download_youtube_mp4(
+            payload.url,
+            payload.quality,
+            start_sec=payload.start_sec,
+            end_sec=payload.end_sec,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -460,7 +554,12 @@ async def api_download_mp4(payload: VideoDownloadRequest, request: Request) -> F
 async def create_mp4_job(payload: VideoDownloadRequest, request: Request) -> dict:
     rate_limiter.check("download_mp4", _client_ip(request), RATE_LIMIT_VIDEO_PER_MIN)
     try:
-        job = start_mp4_job(payload.url, payload.quality)
+        job = start_mp4_job(
+            payload.url,
+            payload.quality,
+            start_sec=payload.start_sec,
+            end_sec=payload.end_sec,
+        )
         return job.to_public_dict()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

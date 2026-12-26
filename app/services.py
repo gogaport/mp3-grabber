@@ -35,6 +35,28 @@ ALLOWED_COVER_HOST_SUFFIXES = (
     "dzcdn.net",
     "deezer.com",
     "bcbits.com",
+    # Social video platforms (TikTok, Instagram, X/Twitter, Reddit, Pinterest, Twitch, VK)
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokv.com",
+    "ibyteimg.com",
+    "muscdn.com",
+    "byteoversea.com",
+    "cdninstagram.com",
+    "fbcdn.net",
+    "twimg.com",
+    "redd.it",
+    "redditmedia.com",
+    "redditstatic.com",
+    "pinimg.com",
+    "jtvnw.net",
+    "twitchcdn.net",
+    "userapi.com",
+    "vkuserphoto.ru",
+    "vkuservideo.net",
+    "vk-cdn.net",
+    "mycdn.me",
 )
 
 ALLOWED_PREVIEW_HOST_SUFFIXES = (
@@ -47,6 +69,19 @@ ALLOWED_PREVIEW_HOST_SUFFIXES = (
     "spotifycdn.com",
 )
 
+SOCIAL_VIDEO_SERVICES = frozenset(
+    {
+        "tiktok",
+        "instagram",
+        "twitter",
+        "reddit",
+        "pinterest",
+        "twitch",
+        "vk",
+    }
+)
+VIDEO_SUPPORTED_SERVICES = frozenset({"youtube", "youtube_music"}) | SOCIAL_VIDEO_SERVICES
+
 SERVICE_LABELS = {
     "spotify": "Spotify",
     "yandex": "Яндекс Музыка",
@@ -55,6 +90,13 @@ SERVICE_LABELS = {
     "soundcloud": "SoundCloud",
     "apple_music": "Apple Music",
     "deezer": "Deezer",
+    "tiktok": "TikTok",
+    "instagram": "Instagram",
+    "twitter": "X / Twitter",
+    "reddit": "Reddit",
+    "pinterest": "Pinterest",
+    "twitch": "Twitch",
+    "vk": "VK Видео",
     "other": "Audio",
 }
 
@@ -169,6 +211,20 @@ def detect_service(url: str) -> str:
         return "apple_music"
     if host in ("deezer.com", "deezer.page.link", "link.deezer.com"):
         return "deezer"
+    if host in ("tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com") or host.endswith(".tiktok.com"):
+        return "tiktok"
+    if host in ("instagram.com", "m.instagram.com", "instagr.am", "ddinstagram.com"):
+        return "instagram"
+    if host in ("twitter.com", "mobile.twitter.com", "x.com", "mobile.x.com", "fxtwitter.com", "vxtwitter.com"):
+        return "twitter"
+    if host in ("reddit.com", "old.reddit.com", "m.reddit.com", "redd.it", "v.redd.it") or host.endswith(".reddit.com"):
+        return "reddit"
+    if host == "pin.it" or host == "pinterest.com" or host.startswith("pinterest.") or host.endswith(".pinterest.com"):
+        return "pinterest"
+    if host in ("twitch.tv", "m.twitch.tv", "clips.twitch.tv") or host.endswith(".twitch.tv"):
+        return "twitch"
+    if host in ("vk.com", "m.vk.com", "vkvideo.ru", "m.vkvideo.ru", "vk.ru"):
+        return "vk"
     return "other"
 
 
@@ -270,15 +326,21 @@ def _yt_dlp_base_opts(yt_clients: list[str] | None = None) -> dict[str, Any]:
 
 
 def _extract_info_with_client_fallback(url: str) -> dict[str, Any]:
-    """Try fast single-client yt-dlp extraction first; fall back to secondary clients only on error."""
+    """Try fast single-client yt-dlp extraction first; fall back to secondary YouTube clients only on error."""
+    is_yt = detect_service(url) in ("youtube", "youtube_music")
     try:
-        with yt_dlp.YoutubeDL(_yt_dlp_base_opts(["tv_samsung"])) as ydl:
+        opts = _yt_dlp_base_opts(["tv_samsung"] if is_yt else None)
+        if not is_yt:
+            opts.pop("extractor_args", None)
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if info:
                 return info
     except Exception:
-        if not resolve_yt_cookies_file():
+        if not is_yt or not resolve_yt_cookies_file():
             raise
+    if not is_yt:
+        raise ValueError("Не удалось получить информацию о треке или видео.")
     with yt_dlp.YoutubeDL(_yt_dlp_base_opts(["tv_downgraded", "web"])) as ydl:
         info = ydl.extract_info(url, download=False)
         if not info:
@@ -1832,10 +1894,17 @@ def _classify_video_tier(fmt: dict[str, Any]) -> int | None:
     return max(matched) if matched else None
 
 
-def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
+def _extract_youtube_video_sync(url: str, service: str = "") -> dict[str, Any]:
+    resolved_service = service or detect_service(url)
     info = _extract_info_with_client_fallback(url)
     if "entries" in info and info["entries"]:
         info = info["entries"][0]
+
+    canonical_url = info.get("webpage_url") or url
+    if resolved_service == "other":
+        resolved_service = detect_service(canonical_url)
+    if resolved_service == "youtube_music":
+        resolved_service = "youtube"
 
     formats = info.get("formats") or []
     best_audio_size = 0
@@ -1845,23 +1914,27 @@ def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
             if sz > best_audio_size:
                 best_audio_size = sz
 
-    tier_sizes: dict[int, int] = {}
+    tier_sizes: dict[int, tuple[int, bool]] = {}  # tier -> (size_bytes, has_embedded_audio)
     for f in formats:
         vcodec = f.get("vcodec")
-        if not vcodec or vcodec == "none":
+        if vcodec == "none":
+            continue
+        if not vcodec and not (f.get("height") or f.get("width")):
             continue
         tier = _classify_video_tier(f)
         if not tier:
             continue
         sz = f.get("filesize") or f.get("filesize_approx") or 0
-        if tier not in tier_sizes or (sz and sz > tier_sizes[tier]):
-            tier_sizes[tier] = sz
+        has_audio = bool(f.get("acodec") and f.get("acodec") != "none")
+        prev = tier_sizes.get(tier)
+        if prev is None or (sz and sz > prev[0]):
+            tier_sizes[tier] = (sz, has_audio)
 
     available_qualities: list[dict[str, Any]] = []
     for tier_height, label in VIDEO_QUALITY_TIERS:
         if tier_height in tier_sizes:
-            v_sz = tier_sizes[tier_height]
-            est_bytes = v_sz + best_audio_size if v_sz else None
+            v_sz, has_audio = tier_sizes[tier_height]
+            est_bytes = (v_sz + (0 if has_audio else best_audio_size)) if v_sz else None
             available_qualities.append(
                 {
                     "height": tier_height,
@@ -1871,28 +1944,43 @@ def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
             )
 
     if not available_qualities:
-        available_qualities = [
-            {"height": 1080, "label": "Full HD · 1080p", "est_size_mb": None},
-            {"height": 720, "label": "HD · 720p", "est_size_mb": None},
-        ]
+        single_h = info.get("height")
+        single_sz = info.get("filesize") or info.get("filesize_approx") or 0
+        single_tier = _classify_video_tier(info) if single_h else None
+        if single_tier:
+            lbl = dict(VIDEO_QUALITY_TIERS).get(single_tier, f"{single_tier}p")
+            available_qualities = [
+                {
+                    "height": single_tier,
+                    "label": lbl,
+                    "est_size_mb": round(single_sz / (1024 * 1024), 1) if single_sz else None,
+                }
+            ]
+        else:
+            available_qualities = [
+                {"height": 1080, "label": "Full HD · 1080p", "est_size_mb": None},
+                {"height": 720, "label": "HD · 720p", "est_size_mb": None},
+            ]
 
     heights = [q["height"] for q in available_qualities]
     default_quality = 1080 if 1080 in heights else min(heights, key=lambda h: abs(h - 1080))
 
     max_video_duration = int(os.getenv("MAX_VIDEO_DURATION_SEC", "7200"))
     max_video_size_mb = int(os.getenv("MAX_VIDEO_SIZE_MB", "1500"))
+    service_label = SERVICE_LABELS.get(resolved_service, "Видео")
 
     return {
-        "service": "youtube",
-        "service_label": "YouTube",
-        "title": info.get("title") or "YouTube Video",
-        "channel": info.get("channel") or info.get("uploader") or "",
+        "service": resolved_service,
+        "service_label": service_label,
+        "title": info.get("title") or f"{service_label} Video",
+        "channel": info.get("channel") or info.get("uploader") or info.get("creator") or "",
         "duration": int(info["duration"]) if info.get("duration") else None,
         "is_live": bool(info.get("is_live")),
         "thumbnail": info.get("thumbnail") or "",
-        "source_url": info.get("webpage_url") or url,
+        "source_url": canonical_url,
         "qualities": available_qualities,
         "default_quality": default_quality,
+        "supports_subtitles": resolved_service in ("youtube", "youtube_music"),
         "max_video_duration_sec": max_video_duration,
         "max_video_size_mb": max_video_size_mb,
     }
@@ -1901,6 +1989,8 @@ def _extract_youtube_video_sync(url: str) -> dict[str, Any]:
 async def inspect_video_url(raw_url: str) -> dict[str, Any]:
     url = validate_url(raw_url)
     service = detect_service(url)
-    if service not in ("youtube", "youtube_music"):
-        raise ValueError("Для скачивания MP4 вставьте ссылку на видео с YouTube (youtube.com или youtu.be).")
-    return await asyncio.to_thread(_extract_youtube_video_sync, url)
+    if service not in VIDEO_SUPPORTED_SERVICES:
+        raise ValueError(
+            "Для скачивания MP4 вставьте ссылку на YouTube, TikTok, Instagram Reels, X/Twitter, Reddit, Pinterest, Twitch или VK Видео."
+        )
+    return await asyncio.to_thread(_extract_youtube_video_sync, url, service)

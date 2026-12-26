@@ -1327,6 +1327,225 @@ a.btn-ghost {
   text-decoration: none;
 }
 
+.btn-xs {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 7px;
+}
+
+/* Collapsible panels (Trim & FX, Lyrics, Subtitles) */
+.collapsible-panel {
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.collapsible-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.collapsible-summary::-webkit-details-marker {
+  display: none;
+}
+
+.collapsible-summary:hover {
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text);
+}
+
+.collapsible-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.collapsible-chevron {
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+
+.collapsible-panel[open] .collapsible-chevron {
+  transform: rotate(180deg);
+}
+
+.collapsible-panel[open] .collapsible-summary {
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.collapsible-body {
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.collapsible-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Trim & FX controls */
+.trim-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.trim-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.trim-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.fx-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fx-select-field {
+  flex: 1;
+  min-width: 210px;
+}
+
+.speed-field {
+  flex: 1;
+  min-width: 180px;
+}
+
+.speed-field input[type="range"] {
+  width: 100%;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* Lyrics panel */
+.lyrics-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.inline-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.lyrics-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lyrics-textarea {
+  width: 100%;
+  min-height: 110px;
+  max-height: 260px;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  outline: none;
+  transition: border-color 0.16s ease;
+}
+
+.lyrics-textarea:focus {
+  border-color: var(--accent);
+}
+
+/* Subtitles panel */
+.subs-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sub-lang-select {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 10px;
+  outline: none;
+  max-width: 240px;
+}
+
+.sub-lang-select:focus {
+  border-color: var(--accent);
+}
+
+.subs-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.subs-preview {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* Responsive */
 @media (max-width: 620px) {
   .app-shell {
@@ -1348,8 +1567,13 @@ a.btn-ghost {
   }
 
   .field-grid,
-  .field-grid-swap {
+  .field-grid-swap,
+  .trim-grid {
     grid-template-columns: 1fr;
+  }
+
+  .subs-actions {
+    margin-left: 0;
   }
 
   .swap-btn {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import os
 import re
 import secrets
@@ -18,8 +19,10 @@ from typing import Any
 import httpx
 import yt_dlp
 
+from app.lyrics import fetch_lyrics
 from app.services import (
     BROWSER_UA,
+    VIDEO_SUPPORTED_SERVICES,
     detect_service,
     get_yandex_proxy,
     is_safe_cover_url,
@@ -57,6 +60,14 @@ PENALTY_KEYWORDS = (
 )
 VALID_BITRATES = {128, 192, 256, 320}
 VALID_VIDEO_QUALITIES = {360, 480, 720, 1080, 1440, 2160}
+VALID_AUDIO_FX = frozenset({"none", "loudnorm", "slowed", "nightcore", "custom"})
+MIN_AUDIO_SPEED = 0.5
+MAX_AUDIO_SPEED = 2.0
+MAX_TIMECODE_SEC = 86400.0
+
+_NUMERIC_SEC_RE = re.compile(r"^\d+(?:\.\d{1,3})?$")
+_MM_SS_RE = re.compile(r"^(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)$")
+_HH_MM_SS_RE = re.compile(r"^(\d{1,2}):([0-5]\d):([0-5]\d(?:\.\d{1,3})?)$")
 
 # Server safety limits (override via env vars on larger servers).
 MAX_AUDIO_DURATION_SEC = int(os.getenv("MAX_AUDIO_DURATION_SEC", "1800"))  # 30 min
@@ -70,6 +81,236 @@ VIDEO_DOWNLOAD_TIMEOUT_SEC = max(120, int(os.getenv("VIDEO_DOWNLOAD_TIMEOUT_SEC"
 MP4_JOB_TTL_SEC = max(60, int(os.getenv("MP4_JOB_TTL_SEC", "600")))
 _DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 _PREFETCH_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def parse_timecode(value: str | float | int | None) -> float | None:
+    """Strictly parse a timecode from seconds, MM:SS, or HH:MM:SS into non-negative float seconds."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Некорректный формат таймкода.")
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0 or fval > MAX_TIMECODE_SEC:
+            raise ValueError("Таймкод должен быть в пределах от 0 до 24 часов.")
+        return round(fval, 3)
+
+    raw = str(value).strip()
+    if not raw:
+        return None
+
+    if _NUMERIC_SEC_RE.match(raw):
+        sec = float(raw)
+    else:
+        m_hms = _HH_MM_SS_RE.match(raw)
+        if m_hms:
+            sec = int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + float(m_hms.group(3))
+        else:
+            m_ms = _MM_SS_RE.match(raw)
+            if m_ms:
+                sec = int(m_ms.group(1)) * 60 + float(m_ms.group(2))
+            else:
+                raise ValueError(
+                    f"Некорректный таймкод «{raw}». Используйте секунды (45), ММ:СС (01:30) или ЧЧ:ММ:СС (01:02:03)."
+                )
+
+    if not math.isfinite(sec) or sec < 0 or sec > MAX_TIMECODE_SEC:
+        raise ValueError("Таймкод должен быть в пределах от 0 до 24 часов.")
+    return round(sec, 3)
+
+
+def validate_trim_range(
+    start_raw: str | float | int | None,
+    end_raw: str | float | int | None,
+    duration: int | float | None = None,
+) -> tuple[float | None, float | None]:
+    """Parse and validate optional trim [start_sec, end_sec] bounds."""
+    start_sec = parse_timecode(start_raw)
+    end_sec = parse_timecode(end_raw)
+
+    if start_sec is not None and end_sec is not None:
+        if end_sec <= start_sec:
+            raise ValueError("Время окончания обрезки («До») должно быть больше времени начала («От»).")
+        if end_sec - start_sec < 0.2:
+            raise ValueError("Минимальная длина обрезаемого фрагмента — 0.2 секунды.")
+    if start_sec is not None and duration and duration > 0 and start_sec >= float(duration):
+        raise ValueError("Время начала обрезки («От») превышает длительность файла.")
+    if start_sec == 0.0 and end_sec is None:
+        start_sec = None
+    return start_sec, end_sec
+
+
+def validate_audio_fx(audio_fx: str = "none", speed: float | None = None) -> tuple[str, float | None]:
+    """Validate audio FX preset and optional custom playback speed (0.5x–2.0x)."""
+    fx = (audio_fx or "none").strip().lower()
+    if fx not in VALID_AUDIO_FX:
+        raise ValueError("Неизвестный аудио-эффект. Доступно: none, loudnorm, slowed, nightcore, custom.")
+
+    clean_speed: float | None = None
+    if speed is not None:
+        try:
+            sp = float(speed)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Скорость должна быть числом от 0.5 до 2.0.") from exc
+        if not math.isfinite(sp) or sp < MIN_AUDIO_SPEED or sp > MAX_AUDIO_SPEED:
+            raise ValueError("Скорость должна быть в диапазоне от 0.5 до 2.0.")
+        clean_speed = round(sp, 3)
+        if fx == "none" and abs(clean_speed - 1.0) > 1e-3:
+            fx = "custom"
+
+    if fx == "custom":
+        if clean_speed is None or abs(clean_speed - 1.0) <= 1e-3:
+            return "none", None
+    return fx, clean_speed
+
+
+def build_audio_fx_filter(audio_fx: str = "none", speed: float | None = None) -> str:
+    """Build a safe, deterministic ffmpeg -af filter graph for the requested audio FX preset."""
+    fx, clean_speed = validate_audio_fx(audio_fx, speed)
+    if fx == "none":
+        return ""
+    if fx == "loudnorm":
+        return "loudnorm=I=-14:TP=-1.5:LRA=11"
+    if fx == "slowed":
+        # 0.85x pitch+tempo + subtle ambient reverb
+        return "aresample=44100,asetrate=44100*0.85,aresample=44100,aecho=0.8:0.88:60:0.35"
+    if fx == "nightcore":
+        # 1.2x pitch+tempo
+        return "aresample=44100,asetrate=44100*1.2,aresample=44100"
+    if fx == "custom" and clean_speed is not None:
+        return f"atempo={clean_speed:.3f}"
+    return ""
+
+
+def apply_audio_trim_fx_sync(
+    src_path: Path,
+    dst_path: Path,
+    bitrate: int = 320,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    fx_filter: str = "",
+) -> Path:
+    """Apply optional trim and/or ffmpeg audio FX filters to an audio file and encode to MP3."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if start_sec is not None:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    if end_sec is not None:
+        cmd.extend(["-to", f"{end_sec:.3f}"])
+    cmd.extend(["-i", str(src_path)])
+    if fx_filter:
+        cmd.extend(["-af", fx_filter])
+    cmd.extend(
+        [
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            f"{bitrate}k",
+            "-compression_level",
+            "9",
+            str(dst_path),
+        ]
+    )
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=FFMPEG_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as exc:
+        dst_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Превышено время обработки аудио ({FFMPEG_TIMEOUT_SEC} сек).") from exc
+    except subprocess.CalledProcessError as exc:
+        dst_path.unlink(missing_ok=True)
+        err = (exc.stderr or b"").decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"Ошибка обработки аудио в ffmpeg: {err or exc}") from exc
+
+    if not dst_path.exists() or dst_path.stat().st_size < 256:
+        dst_path.unlink(missing_ok=True)
+        raise ValueError("После обрезки получился пустой фрагмент. Проверьте таймкоды «От» и «До».")
+    return dst_path
+
+
+def trim_video_sync(
+    src_path: Path,
+    dst_path: Path,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> Path:
+    """Trim an MP4 video cleanly (fast stream-copy first, re-encode fallback if stream-copy fails)."""
+    if start_sec is None and end_sec is None:
+        return src_path
+
+    dur_args: list[str] = []
+    if end_sec is not None:
+        seg_len = end_sec - (start_sec or 0.0)
+        if seg_len <= 0:
+            raise ValueError("Время окончания обрезки («До») должно быть больше времени начала («От»).")
+        dur_args = ["-t", f"{seg_len:.3f}"]
+
+    ss_args = ["-ss", f"{start_sec:.3f}"] if start_sec is not None else []
+
+    fast_cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        *ss_args,
+        "-i",
+        str(src_path),
+        *dur_args,
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+        str(dst_path),
+    ]
+    try:
+        subprocess.run(fast_cmd, check=True, capture_output=True, timeout=FFMPEG_TIMEOUT_SEC)
+        if dst_path.exists() and dst_path.stat().st_size >= 1024:
+            return dst_path
+    except subprocess.TimeoutExpired as exc:
+        dst_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Превышено время обрезки видео ({FFMPEG_TIMEOUT_SEC} сек).") from exc
+    except subprocess.CalledProcessError:
+        dst_path.unlink(missing_ok=True)
+
+    # Fallback: accurate H.264/AAC re-encode if stream copy fails or yields empty output.
+    reencode_cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        *ss_args,
+        "-i",
+        str(src_path),
+        *dur_args,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        str(dst_path),
+    ]
+    try:
+        subprocess.run(reencode_cmd, check=True, capture_output=True, timeout=FFMPEG_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as exc:
+        dst_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Превышено время обрезки видео ({FFMPEG_TIMEOUT_SEC} сек).") from exc
+    except subprocess.CalledProcessError as exc:
+        dst_path.unlink(missing_ok=True)
+        err = (exc.stderr or b"").decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"Ошибка обрезки видео в ffmpeg: {err or exc}") from exc
+
+    if not dst_path.exists() or dst_path.stat().st_size < 1024:
+        dst_path.unlink(missing_ok=True)
+        raise ValueError("После обрезки видео получился пустой файл. Проверьте таймкоды «От» и «До».")
+    return dst_path
 
 
 def _format_limit_duration(sec: int) -> str:
@@ -775,11 +1016,15 @@ async def _try_download_from_cached_stream(source_url: str, tmp_dir: Path, bitra
 def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -> Path:
     out_tmpl = str(tmp_dir / "raw_ytdlp.%(ext)s")
     is_sc = "soundcloud.com" in source_url.lower()
+    is_yt = detect_service(source_url) in ("youtube", "youtube_music")
     fmt = "bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best" if is_sc else "bestaudio/best"
 
     def _run(clients: list[str] | None) -> Path:
+        common = _yt_dlp_common_opts(clients)
+        if not is_yt:
+            common.pop("extractor_args", None)
         opts = {
-            **_yt_dlp_common_opts(clients),
+            **common,
             "format": fmt,
             "outtmpl": out_tmpl,
             "max_filesize": MAX_AUDIO_SIZE_MB * 1024 * 1024,
@@ -800,11 +1045,11 @@ def _download_mp3_via_ytdlp_sync(source_url: str, tmp_dir: Path, bitrate: int) -
         return mp3_path
 
     try:
-        return _run(["tv_samsung"])
+        return _run(["tv_samsung"] if is_yt else None)
     except ValueError:
         raise
     except Exception:
-        if not resolve_yt_cookies_file():
+        if not is_yt or not resolve_yt_cookies_file():
             raise
         return _run(["tv_downgraded", "web"])
 
@@ -820,8 +1065,15 @@ async def download_tagged_mp3(
     duration: int | None = None,
     bitrate: int = 320,
     custom_cover_bytes: bytes | None = None,
+    start_sec: str | float | int | None = None,
+    end_sec: str | float | int | None = None,
+    audio_fx: str = "none",
+    speed: float | None = None,
+    auto_lyrics: bool = True,
+    lyrics_text: str = "",
+    synced_lyrics: str = "",
 ) -> tuple[Path, Path, str, str, str]:
-    """Download MP3, write clean ID3v2.3 tags + square cover, return (tmp_dir, mp3_path, filename, origin, timing)."""
+    """Download MP3, optionally trim/apply FX, write clean ID3v2.3 tags + cover + lyrics."""
     t0 = time.monotonic()
     clean_url = validate_url(url)
     resolved_service = service or detect_service(clean_url)
@@ -831,11 +1083,24 @@ async def download_tagged_mp3(
             f"Трек слишком длинный (лимит сервера — {_format_limit_duration(MAX_AUDIO_DURATION_SEC)})."
         )
 
+    trim_start, trim_end = validate_trim_range(start_sec, end_sec, duration=duration)
+    fx_filter = build_audio_fx_filter(audio_fx, speed)
+
+    user_plain_lyrics = (lyrics_text or "").strip()
+    user_synced_lyrics = (synced_lyrics or "").strip()
+
     async with _DOWNLOAD_SEMAPHORE:
         tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_audio_"))
         cover_task: asyncio.Task[bytes | None] | None = None
         if not custom_cover_bytes and cover_url:
             cover_task = asyncio.create_task(_fetch_cover_bytes(cover_url))
+
+        lyrics_task: asyncio.Task[dict[str, Any]] | None = None
+        if auto_lyrics and not user_plain_lyrics and not user_synced_lyrics and (artist or title):
+            lyrics_task = asyncio.create_task(
+                fetch_lyrics(artist=artist, title=title, album=album, duration=duration, timeout=3.5)
+            )
+
         try:
             mp3_path = tmp_dir / "track.mp3"
             audio_origin = resolved_service
@@ -934,6 +1199,20 @@ async def download_tagged_mp3(
                             raise
             t_audio = time.monotonic() - t_audio_start
 
+            # Optional trim / audio FX processing via ffmpeg
+            if trim_start is not None or trim_end is not None or fx_filter:
+                processed_path = tmp_dir / "track_fx.mp3"
+                await asyncio.to_thread(
+                    apply_audio_trim_fx_sync,
+                    mp3_path,
+                    processed_path,
+                    bitrate,
+                    trim_start,
+                    trim_end,
+                    fx_filter,
+                )
+                processed_path.replace(mp3_path)
+
             cover_bytes = custom_cover_bytes
             if cover_task is not None:
                 cover_bytes = await cover_task
@@ -951,8 +1230,29 @@ async def download_tagged_mp3(
                 if cover_url:
                     cover_bytes = await _fetch_cover_bytes(cover_url)
 
+            final_plain_lyrics = user_plain_lyrics
+            final_synced_lyrics = user_synced_lyrics
+            if lyrics_task is not None:
+                try:
+                    lyr = await asyncio.wait_for(lyrics_task, timeout=1.5)
+                    if isinstance(lyr, dict) and lyr.get("found"):
+                        final_plain_lyrics = lyr.get("plain_lyrics") or ""
+                        final_synced_lyrics = lyr.get("synced_lyrics") or ""
+                except Exception:
+                    if not lyrics_task.done():
+                        lyrics_task.cancel()
+
             t_tag_start = time.monotonic()
-            await asyncio.to_thread(tag_mp3, mp3_path, title, artist, album, cover_bytes)
+            await asyncio.to_thread(
+                tag_mp3,
+                mp3_path,
+                title,
+                artist,
+                album,
+                cover_bytes,
+                final_plain_lyrics,
+                final_synced_lyrics,
+            )
             t_tag = time.monotonic() - t_tag_start
             t_total = time.monotonic() - t0
             timing = f"total={t_total:.2f}s, audio={t_audio:.2f}s, tag={t_tag:.2f}s"
@@ -962,6 +1262,8 @@ async def download_tagged_mp3(
         except Exception:
             if cover_task is not None and not cover_task.done():
                 cover_task.cancel()
+            if lyrics_task is not None and not lyrics_task.done():
+                lyrics_task.cancel()
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
 
@@ -1077,9 +1379,14 @@ def _download_youtube_mp4_sync(
                 }
             )
 
+    is_yt = detect_service(url) in ("youtube", "youtube_music")
+
     def _run(clients: list[str] | None) -> tuple[Path, str]:
+        common = _yt_dlp_common_opts(clients)
+        if not is_yt:
+            common.pop("extractor_args", None)
         opts: dict[str, Any] = {
-            **_yt_dlp_common_opts(clients),
+            **common,
             "format": fmt,
             "outtmpl": out_tmpl,
             "merge_output_format": "mp4",
@@ -1094,7 +1401,7 @@ def _download_youtube_mp4_sync(
             opts["postprocessor_hooks"] = [_postprocessor_hook]
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            title = (info or {}).get("title") or "YouTube Video"
+            title = (info or {}).get("title") or "Video"
 
         mp4_files = list(tmp_dir.glob("*.mp4"))
         if not mp4_files:
@@ -1105,24 +1412,32 @@ def _download_youtube_mp4_sync(
         return mp4_files[0], title
 
     try:
-        return _run(["tv_samsung"])
+        return _run(["tv_samsung"] if is_yt else None)
     except (ValueError, _JobCancelledError):
         raise
     except Exception:
         if cancel_check and cancel_check():
             raise _JobCancelledError("Скачивание отменено.")
-        if not resolve_yt_cookies_file():
+        if not is_yt or not resolve_yt_cookies_file():
             raise
         return _run(["tv_downgraded", "web"])
 
 
-async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Path, str]:
-    """Download YouTube video in MP4 up to requested quality (360..2160p), return (tmp_dir, mp4_path, filename)."""
+async def download_youtube_mp4(
+    url: str,
+    quality: int = 1080,
+    start_sec: str | float | int | None = None,
+    end_sec: str | float | int | None = None,
+) -> tuple[Path, Path, str]:
+    """Download video (YouTube & social platforms) in MP4 with optional trim, return (tmp_dir, mp4_path, filename)."""
     clean_url = validate_url(url)
     service = detect_service(clean_url)
-    if service not in ("youtube", "youtube_music"):
-        raise ValueError("Для скачивания MP4 нужна ссылка на YouTube.")
+    if service not in VIDEO_SUPPORTED_SERVICES:
+        raise ValueError(
+            "Для скачивания MP4 нужна ссылка на YouTube, TikTok, Instagram Reels, X/Twitter, Reddit, Pinterest, Twitch или VK Видео."
+        )
 
+    trim_start, trim_end = validate_trim_range(start_sec, end_sec)
     q = quality if quality in VALID_VIDEO_QUALITIES else 1080
     async with _DOWNLOAD_SEMAPHORE:
         tmp_dir = Path(tempfile.mkdtemp(prefix="mp3grab_video_"))
@@ -1131,6 +1446,10 @@ async def download_youtube_mp4(url: str, quality: int = 1080) -> tuple[Path, Pat
                 asyncio.to_thread(_download_youtube_mp4_sync, clean_url, q, tmp_dir),
                 timeout=VIDEO_DOWNLOAD_TIMEOUT_SEC,
             )
+            if trim_start is not None or trim_end is not None:
+                trimmed_path = tmp_dir / "video_trimmed.mp4"
+                await asyncio.to_thread(trim_video_sync, mp4_path, trimmed_path, trim_start, trim_end)
+                trimmed_path.replace(mp4_path)
             filename = build_video_filename(title, q, "mp4")
             return tmp_dir, mp4_path, filename
         except asyncio.TimeoutError as exc:
@@ -1154,6 +1473,8 @@ class Mp4Job:
     job_id: str
     url: str
     quality: int
+    start_sec: float | None = None
+    end_sec: float | None = None
     status: str = "queued"  # queued | downloading | merging | ready | error | cancelled
     percent: float = 0.0
     downloaded_bytes: int = 0
@@ -1265,6 +1586,20 @@ async def _run_mp4_job(job: Mp4Job) -> None:
             if job.cancel_requested:
                 raise _JobCancelledError("Скачивание отменено.")
 
+            if job.start_sec is not None or job.end_sec is not None:
+                job.status = "merging"
+                job.percent = max(job.percent, 97.0)
+                job.stage_label = "Обрезаем видео по таймкоду..."
+                job.speed_bytes_s = 0.0
+                job.eta_sec = None
+                job.updated_at = time.monotonic()
+                trimmed_path = tmp_dir / "video_trimmed.mp4"
+                await asyncio.to_thread(trim_video_sync, mp4_path, trimmed_path, job.start_sec, job.end_sec)
+                trimmed_path.replace(mp4_path)
+
+            if job.cancel_requested:
+                raise _JobCancelledError("Скачивание отменено.")
+
             job.filename = build_video_filename(title, job.quality, "mp4")
             job.file_path = mp4_path
             job.file_size_bytes = mp4_path.stat().st_size if mp4_path.exists() else 0
@@ -1310,16 +1645,24 @@ async def _run_mp4_job(job: Mp4Job) -> None:
         job.expires_at = time.monotonic() + 120.0
 
 
-def start_mp4_job(url: str, quality: int = 1080) -> Mp4Job:
+def start_mp4_job(
+    url: str,
+    quality: int = 1080,
+    start_sec: str | float | int | None = None,
+    end_sec: str | float | int | None = None,
+) -> Mp4Job:
     clean_url = validate_url(url)
     service = detect_service(clean_url)
-    if service not in ("youtube", "youtube_music"):
-        raise ValueError("Для скачивания MP4 нужна ссылка на YouTube.")
+    if service not in VIDEO_SUPPORTED_SERVICES:
+        raise ValueError(
+            "Для скачивания MP4 нужна ссылка на YouTube, TikTok, Instagram Reels, X/Twitter, Reddit, Pinterest, Twitch или VK Видео."
+        )
+    trim_start, trim_end = validate_trim_range(start_sec, end_sec)
     q = quality if quality in VALID_VIDEO_QUALITIES else 1080
     prune_mp4_jobs()
 
     job_id = secrets.token_urlsafe(16)
-    job = Mp4Job(job_id=job_id, url=clean_url, quality=q)
+    job = Mp4Job(job_id=job_id, url=clean_url, quality=q, start_sec=trim_start, end_sec=trim_end)
     _MP4_JOBS[job_id] = job
     job.task = asyncio.create_task(_run_mp4_job(job))
     return job

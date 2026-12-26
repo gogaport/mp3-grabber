@@ -16,11 +16,14 @@
     collectionFailedIndices: [],
     customCoverFile: null,
     customCoverObjectUrl: null,
+    lyricsData: null,
     videoData: null,
     selectedQuality: savedPrefs.videoQuality || 1080,
     activeVideoJobId: null,
     activeVideoEventSource: null,
     activeVideoPollTimer: null,
+    subsLanguages: [],
+    subsData: null,
     previewUrl: "",
     previewButtonEl: null,
     previewUsedProxy: false,
@@ -72,6 +75,25 @@
     downloadCoverBtn: document.getElementById("downloadCoverBtn"),
     resetCoverBtn: document.getElementById("resetCoverBtn"),
     customCoverName: document.getElementById("customCoverName"),
+    audioEditDetails: document.getElementById("audioEditDetails"),
+    audioEditBadge: document.getElementById("audioEditBadge"),
+    audioTrimStart: document.getElementById("audioTrimStart"),
+    audioTrimEnd: document.getElementById("audioTrimEnd"),
+    audioTrimStartFromPlayer: document.getElementById("audioTrimStartFromPlayer"),
+    audioTrimEndFromPlayer: document.getElementById("audioTrimEndFromPlayer"),
+    audioFxSelect: document.getElementById("audioFxSelect"),
+    audioSpeedWrap: document.getElementById("audioSpeedWrap"),
+    audioSpeedInput: document.getElementById("audioSpeedInput"),
+    audioSpeedValue: document.getElementById("audioSpeedValue"),
+    resetAudioEditBtn: document.getElementById("resetAudioEditBtn"),
+    lyricsDetails: document.getElementById("lyricsDetails"),
+    lyricsBadge: document.getElementById("lyricsBadge"),
+    autoLyricsToggle: document.getElementById("autoLyricsToggle"),
+    fetchLyricsBtn: document.getElementById("fetchLyricsBtn"),
+    copyLyricsBtn: document.getElementById("copyLyricsBtn"),
+    downloadLrcBtn: document.getElementById("downloadLrcBtn"),
+    lyricsTextarea: document.getElementById("lyricsTextarea"),
+    lyricsStatus: document.getElementById("lyricsStatus"),
     audioFilenamePreview: document.getElementById("audioFilenamePreview"),
     downloadMp3Btn: document.getElementById("downloadMp3Btn"),
     audioStatus: document.getElementById("audioStatus"),
@@ -96,11 +118,27 @@
     colStatus: document.getElementById("colStatus"),
 
     videoResult: document.getElementById("videoResult"),
+    videoServiceTag: document.getElementById("videoServiceTag"),
     videoThumbImg: document.getElementById("videoThumbImg"),
     videoDurationBadge: document.getElementById("videoDurationBadge"),
     videoTitle: document.getElementById("videoTitle"),
     videoChannel: document.getElementById("videoChannel"),
     qualityGrid: document.getElementById("qualityGrid"),
+    videoTrimDetails: document.getElementById("videoTrimDetails"),
+    videoTrimBadge: document.getElementById("videoTrimBadge"),
+    videoTrimStart: document.getElementById("videoTrimStart"),
+    videoTrimEnd: document.getElementById("videoTrimEnd"),
+    resetVideoTrimBtn: document.getElementById("resetVideoTrimBtn"),
+    videoSubsDetails: document.getElementById("videoSubsDetails"),
+    videoSubsBadge: document.getElementById("videoSubsBadge"),
+    loadSubsBtn: document.getElementById("loadSubsBtn"),
+    subLangSelect: document.getElementById("subLangSelect"),
+    subsActions: document.getElementById("subsActions"),
+    copySubsBtn: document.getElementById("copySubsBtn"),
+    downloadSubTxtBtn: document.getElementById("downloadSubTxtBtn"),
+    downloadSubSrtBtn: document.getElementById("downloadSubSrtBtn"),
+    subsStatus: document.getElementById("subsStatus"),
+    subsPreview: document.getElementById("subsPreview"),
     videoProgressWrap: document.getElementById("videoProgressWrap"),
     videoProgressFill: document.getElementById("videoProgressFill"),
     videoProgressText: document.getElementById("videoProgressText"),
@@ -202,6 +240,10 @@
       els.bitrateSelect.value = String(savedPrefs.bitrate);
       els.colBitrateSelect.value = String(savedPrefs.bitrate);
     }
+    if (typeof savedPrefs.autoLyrics === "boolean") {
+      els.autoLyricsToggle.checked = savedPrefs.autoLyrics;
+    }
+    updateLyricsBadge();
   }
 
   function apiUrl(path) {
@@ -256,6 +298,16 @@
     return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
   }
 
+  function formatTimecodeFromSec(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const total = Math.floor(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const rem = total % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+    return `${m}:${String(rem).padStart(2, "0")}`;
+  }
+
   function estimateMp3Mb(durationSec, bitrateKbps) {
     if (!durationSec) return null;
     const bytes = (durationSec * bitrateKbps * 1000) / 8 + 80_000;
@@ -272,6 +324,13 @@
       if (["soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"].includes(host)) return "SoundCloud";
       if (host === "music.apple.com") return "Apple Music";
       if (["deezer.com", "deezer.page.link", "link.deezer.com"].includes(host)) return "Deezer";
+      if (["tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"].includes(host) || host.endsWith(".tiktok.com")) return "TikTok";
+      if (["instagram.com", "m.instagram.com", "instagr.am", "ddinstagram.com"].includes(host)) return "Instagram";
+      if (["twitter.com", "mobile.twitter.com", "x.com", "mobile.x.com", "fxtwitter.com", "vxtwitter.com"].includes(host)) return "X / Twitter";
+      if (["reddit.com", "old.reddit.com", "m.reddit.com", "redd.it", "v.redd.it"].includes(host) || host.endsWith(".reddit.com")) return "Reddit";
+      if (host === "pin.it" || host === "pinterest.com" || host.startsWith("pinterest.") || host.endsWith(".pinterest.com")) return "Pinterest";
+      if (["twitch.tv", "m.twitch.tv", "clips.twitch.tv"].includes(host) || host.endsWith(".twitch.tv")) return "Twitch";
+      if (["vk.com", "m.vk.com", "vkvideo.ru", "m.vkvideo.ru", "vk.ru"].includes(host)) return "VK Видео";
     } catch {
       return "";
     }
@@ -435,17 +494,108 @@
     els.modeVideoBtn.setAttribute("aria-selected", String(!isAudio));
 
     els.urlInput.placeholder = isAudio
-      ? "Ссылка на трек/плейлист или «Исполнитель – Название»..."
-      : "Вставьте ссылку на видео YouTube (youtube.com или youtu.be)...";
+      ? "Ссылка на трек, плейлист, ролик или «Исполнитель – Название»..."
+      : "Ссылка на видео: YouTube, TikTok, Instagram Reels, X, Reddit, Twitch, VK...";
 
     els.supportedServices.innerHTML = isAudio
-      ? "<span>Spotify</span><span>Яндекс Музыка</span><span>YouTube Music</span><span>SoundCloud</span><span>Apple Music</span><span>Deezer</span>"
-      : "<span>YouTube MP4</span><span>Full HD · 1080p</span><span>2K · 1440p</span><span>4K · 2160p</span>";
+      ? "<span>Spotify</span><span>Яндекс Музыка</span><span>YouTube Music</span><span>SoundCloud</span><span>Apple Music</span><span>Deezer</span><span>TikTok / Reels</span>"
+      : "<span>YouTube (до 4K)</span><span>TikTok</span><span>Instagram Reels</span><span>X / Twitter</span><span>Reddit</span><span>Pinterest</span><span>Twitch</span><span>VK Видео</span>";
 
     showError("");
     els.audioResult.classList.toggle("hidden", !isAudio || !state.audioData);
     els.collectionResult.classList.toggle("hidden", !isAudio || !state.collectionData);
     els.videoResult.classList.toggle("hidden", isAudio || !state.videoData);
+  }
+
+  function updateAudioEditBadge() {
+    const hasTrim = Boolean(els.audioTrimStart.value.trim() || els.audioTrimEnd.value.trim());
+    const fx = els.audioFxSelect.value || "none";
+    const speed = Number(els.audioSpeedInput.value) || 1.0;
+    const hasFx = fx !== "none" && (fx !== "custom" || Math.abs(speed - 1.0) > 0.001);
+    const active = hasTrim || hasFx;
+    els.audioEditBadge.classList.toggle("hidden", !active);
+    if (active) {
+      const parts = [];
+      if (hasTrim) parts.push("Обрезка");
+      if (hasFx) {
+        const fxNames = {
+          loudnorm: "Loudnorm",
+          slowed: "Slowed",
+          nightcore: "Nightcore",
+          custom: `${speed.toFixed(2)}×`,
+        };
+        parts.push(fxNames[fx] || "FX");
+      }
+      els.audioEditBadge.textContent = parts.join(" · ");
+    }
+  }
+
+  function resetAudioEditControls() {
+    els.audioTrimStart.value = "";
+    els.audioTrimEnd.value = "";
+    els.audioFxSelect.value = "none";
+    els.audioSpeedInput.value = "1.0";
+    els.audioSpeedValue.textContent = "1.00×";
+    els.audioSpeedWrap.classList.add("hidden");
+    els.audioEditDetails.open = false;
+    updateAudioEditBadge();
+  }
+
+  function updateLyricsBadge() {
+    const txt = (els.lyricsTextarea?.value || "").trim();
+    const autoOn = Boolean(els.autoLyricsToggle?.checked);
+    const hasLrc = /\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/.test(txt);
+
+    els.copyLyricsBtn?.classList.toggle("hidden", !txt);
+    els.downloadLrcBtn?.classList.toggle("hidden", !txt);
+
+    if (!els.lyricsBadge) return;
+    if (txt) {
+      els.lyricsBadge.textContent = hasLrc ? "Синхр. LRC" : "Текст готов";
+      els.lyricsBadge.classList.add("meta-pill-accent");
+    } else if (autoOn) {
+      els.lyricsBadge.textContent = "Авто · ВКЛ";
+      els.lyricsBadge.classList.add("meta-pill-accent");
+    } else {
+      els.lyricsBadge.textContent = "Выкл";
+      els.lyricsBadge.classList.remove("meta-pill-accent");
+    }
+  }
+
+  function resetLyricsState() {
+    state.lyricsData = null;
+    els.lyricsTextarea.value = "";
+    els.lyricsDetails.open = false;
+    setStatus(els.lyricsStatus, "");
+    updateLyricsBadge();
+  }
+
+  function updateVideoTrimBadge() {
+    const active = Boolean(els.videoTrimStart.value.trim() || els.videoTrimEnd.value.trim());
+    els.videoTrimBadge.classList.toggle("hidden", !active);
+  }
+
+  function resetVideoTrimControls() {
+    els.videoTrimStart.value = "";
+    els.videoTrimEnd.value = "";
+    els.videoTrimDetails.open = false;
+    updateVideoTrimBadge();
+  }
+
+  function resetVideoSubsState(supported) {
+    state.subsLanguages = [];
+    state.subsData = null;
+    els.videoSubsDetails.open = false;
+    els.videoSubsDetails.classList.toggle("hidden", !supported);
+    els.videoSubsBadge.textContent = "";
+    els.videoSubsBadge.classList.add("hidden");
+    els.subLangSelect.innerHTML = "";
+    els.subLangSelect.classList.add("hidden");
+    els.subsActions.classList.add("hidden");
+    els.subsPreview.textContent = "";
+    els.subsPreview.classList.add("hidden");
+    setButtonLoading(els.loadSubsBtn, false);
+    setStatus(els.subsStatus, "");
   }
 
   function updateTelegramPreview() {
@@ -533,6 +683,8 @@
     stopPreviewPlayback();
     state.audioData = data;
     clearCustomCover();
+    resetAudioEditControls();
+    resetLyricsState();
 
     els.audioServiceTag.textContent = data.service_label || "Audio";
     els.artistInput.value = data.artist || "";
@@ -1102,6 +1254,8 @@
     cleanupActiveVideoStream();
     state.activeVideoJobId = null;
     state.videoData = data;
+    resetVideoTrimControls();
+    resetVideoSubsState(Boolean(data.supports_subtitles || data.service === "youtube"));
 
     const availHeights = (data.qualities || []).map((q) => q.height);
     const preferred = loadPrefs().videoQuality;
@@ -1111,10 +1265,13 @@
       state.selectedQuality = data.default_quality || 1080;
     }
 
+    if (els.videoServiceTag) {
+      els.videoServiceTag.textContent = data.service_label || "Видео";
+    }
     els.videoThumbImg.src = data.thumbnail
       ? apiUrl(`/api/cover-proxy?url=${encodeURIComponent(data.thumbnail)}`)
       : "";
-    els.videoTitle.textContent = data.title || "YouTube Video";
+    els.videoTitle.textContent = data.title || "Видео";
     els.videoChannel.textContent = data.channel || "";
 
     if (data.duration) {
@@ -1217,7 +1374,7 @@
     if (!url) {
       showError(
         state.mode === "video"
-          ? "Вставьте ссылку на видео с YouTube."
+          ? "Вставьте ссылку на видео (YouTube, TikTok, Instagram Reels, X, Reddit, Twitch или VK)."
           : "Вставьте ссылку или введите название трека."
       );
       return;
@@ -1442,6 +1599,241 @@
     els.tgCoverFallback.classList.remove("hidden");
   });
 
+  // Audio Trim & FX controls
+  function applyPlayerTimeToInput(targetInput) {
+    const cur = previewAudio.currentTime;
+    if (!previewAudio.src || !Number.isFinite(cur) || cur <= 0) {
+      setStatus(els.audioStatus, "Сначала запустите прослушивание трека (▶ на обложке), чтобы взять текущую позицию.", "");
+      return;
+    }
+    targetInput.value = formatTimecodeFromSec(cur);
+    updateAudioEditBadge();
+  }
+
+  els.audioTrimStartFromPlayer.addEventListener("click", () => applyPlayerTimeToInput(els.audioTrimStart));
+  els.audioTrimEndFromPlayer.addEventListener("click", () => applyPlayerTimeToInput(els.audioTrimEnd));
+  els.audioTrimStart.addEventListener("input", updateAudioEditBadge);
+  els.audioTrimEnd.addEventListener("input", updateAudioEditBadge);
+
+  els.audioFxSelect.addEventListener("change", () => {
+    const isCustom = els.audioFxSelect.value === "custom";
+    els.audioSpeedWrap.classList.toggle("hidden", !isCustom);
+    updateAudioEditBadge();
+  });
+
+  els.audioSpeedInput.addEventListener("input", () => {
+    const val = Number(els.audioSpeedInput.value) || 1.0;
+    els.audioSpeedValue.textContent = `${val.toFixed(2)}×`;
+    updateAudioEditBadge();
+  });
+
+  els.resetAudioEditBtn.addEventListener("click", () => {
+    resetAudioEditControls();
+    els.audioEditDetails.open = true;
+  });
+
+  // Lyrics (LRCLIB) controls
+  els.autoLyricsToggle.addEventListener("change", () => {
+    savePrefs({ autoLyrics: els.autoLyricsToggle.checked });
+    updateLyricsBadge();
+  });
+
+  els.lyricsTextarea.addEventListener("input", updateLyricsBadge);
+
+  els.fetchLyricsBtn.addEventListener("click", async () => {
+    if (!state.audioData) return;
+    const artist = els.artistInput.value.trim();
+    const title = els.titleInput.value.trim();
+    const album = els.albumInput.value.trim();
+    if (!artist && !title) {
+      setStatus(els.lyricsStatus, "Укажите исполнителя или название трека.", "err");
+      return;
+    }
+
+    setButtonLoading(els.fetchLyricsBtn, true, "Ищем...");
+    setStatus(els.lyricsStatus, "Ищем текст песни в LRCLIB...");
+    try {
+      const resp = await fetch(apiUrl("/api/lyrics"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          artist,
+          title,
+          album,
+          duration: state.audioData.duration || null,
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(await parseErrorResponse(resp));
+      }
+      const data = await resp.json();
+      state.lyricsData = data;
+      if (data.found) {
+        const text = data.synced_lyrics || data.plain_lyrics || "";
+        els.lyricsTextarea.value = text;
+        updateLyricsBadge();
+        setStatus(
+          els.lyricsStatus,
+          data.synced_lyrics
+            ? "Найден синхронизированный текст (LRC → запишется в SYLT + USLT)."
+            : "Найден текст песни (запишется в ID3 USLT).",
+          "ok"
+        );
+      } else {
+        setStatus(
+          els.lyricsStatus,
+          data.instrumental
+            ? "По данным LRCLIB это инструментальный трек."
+            : "Текст не найден в LRCLIB. Можно вставить свой вручную.",
+          ""
+        );
+      }
+    } catch (err) {
+      setStatus(els.lyricsStatus, err.message || "Не удалось загрузить текст песни.", "err");
+    } finally {
+      setButtonLoading(els.fetchLyricsBtn, false);
+    }
+  });
+
+  els.copyLyricsBtn.addEventListener("click", async () => {
+    const txt = els.lyricsTextarea.value.trim();
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      setStatus(els.lyricsStatus, "Текст скопирован в буфер обмена.", "ok");
+    } catch {
+      setStatus(els.lyricsStatus, "Не удалось скопировать текст.", "err");
+    }
+  });
+
+  els.downloadLrcBtn.addEventListener("click", () => {
+    const txt = els.lyricsTextarea.value.trim();
+    if (!txt) return;
+    const base = sanitizeDisplayFilename(
+      els.artistInput.value.trim()
+        ? `${els.artistInput.value.trim()} – ${els.titleInput.value.trim() || "lyrics"}`
+        : (els.titleInput.value.trim() || "lyrics")
+    );
+    const hasLrc = /\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/.test(txt);
+    const blob = new Blob([txt + "\n"], { type: "text/plain;charset=utf-8" });
+    triggerBrowserDownload(blob, `${base}.${hasLrc ? "lrc" : "txt"}`);
+  });
+
+  // Video trim controls
+  els.videoTrimStart.addEventListener("input", updateVideoTrimBadge);
+  els.videoTrimEnd.addEventListener("input", updateVideoTrimBadge);
+  els.resetVideoTrimBtn.addEventListener("click", () => {
+    resetVideoTrimControls();
+    els.videoTrimDetails.open = true;
+  });
+
+  // YouTube Subtitles / Transcript controls
+  async function fetchSelectedSubtitle(langCode) {
+    if (!state.videoData || !langCode) return;
+    const langMeta = state.subsLanguages.find((l) => l.code === langCode);
+    setStatus(els.subsStatus, `Загружаем субтитры (${langMeta ? langMeta.label : langCode})...`);
+    els.subsActions.classList.add("hidden");
+    try {
+      const resp = await fetch(apiUrl("/api/subtitles"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: state.videoData.source_url || els.urlInput.value.trim(),
+          action: "fetch",
+          lang: langCode,
+          format: "txt",
+          auto: langMeta ? Boolean(langMeta.auto) : null,
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(await parseErrorResponse(resp));
+      }
+      const data = await resp.json();
+      state.subsData = data;
+      els.subsPreview.textContent = data.txt || data.content || "";
+      els.subsPreview.classList.remove("hidden");
+      els.subsActions.classList.remove("hidden");
+      els.videoSubsBadge.textContent = langCode.toUpperCase();
+      els.videoSubsBadge.classList.remove("hidden");
+      setStatus(els.subsStatus, `Загружено реплик: ${data.cues_count || 0}`, "ok");
+    } catch (err) {
+      state.subsData = null;
+      els.subsPreview.classList.add("hidden");
+      els.subsActions.classList.add("hidden");
+      setStatus(els.subsStatus, err.message || "Не удалось загрузить субтитры.", "err");
+    }
+  }
+
+  els.loadSubsBtn.addEventListener("click", async () => {
+    if (!state.videoData) return;
+    setButtonLoading(els.loadSubsBtn, true, "Ищем...");
+    setStatus(els.subsStatus, "Получаем список доступных субтитров...");
+    try {
+      const resp = await fetch(apiUrl("/api/subtitles"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: state.videoData.source_url || els.urlInput.value.trim(),
+          action: "list",
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(await parseErrorResponse(resp));
+      }
+      const data = await resp.json();
+      const langs = Array.isArray(data.languages) ? data.languages : [];
+      state.subsLanguages = langs;
+      els.subLangSelect.innerHTML = "";
+      if (!langs.length) {
+        els.subLangSelect.classList.add("hidden");
+        els.subsPreview.classList.add("hidden");
+        els.subsActions.classList.add("hidden");
+        setStatus(els.subsStatus, "Для этого видео субтитры не найдены.", "");
+        return;
+      }
+      for (const item of langs) {
+        const opt = document.createElement("option");
+        opt.value = item.code;
+        opt.textContent = item.label || item.code;
+        els.subLangSelect.appendChild(opt);
+      }
+      els.subLangSelect.value = data.default_lang || langs[0].code;
+      els.subLangSelect.classList.remove("hidden");
+      await fetchSelectedSubtitle(els.subLangSelect.value);
+    } catch (err) {
+      setStatus(els.subsStatus, err.message || "Не удалось получить список субтитров.", "err");
+    } finally {
+      setButtonLoading(els.loadSubsBtn, false);
+    }
+  });
+
+  els.subLangSelect.addEventListener("change", () => {
+    fetchSelectedSubtitle(els.subLangSelect.value);
+  });
+
+  els.copySubsBtn.addEventListener("click", async () => {
+    const txt = state.subsData?.txt || els.subsPreview.textContent || "";
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      setStatus(els.subsStatus, "Текст субтитров скопирован.", "ok");
+    } catch {
+      setStatus(els.subsStatus, "Не удалось скопировать текст.", "err");
+    }
+  });
+
+  els.downloadSubTxtBtn.addEventListener("click", () => {
+    if (!state.subsData?.txt) return;
+    const blob = new Blob([state.subsData.txt], { type: "text/plain;charset=utf-8" });
+    triggerBrowserDownload(blob, state.subsData.txt_filename || "transcript.txt");
+  });
+
+  els.downloadSubSrtBtn.addEventListener("click", () => {
+    if (!state.subsData?.srt) return;
+    const blob = new Blob([state.subsData.srt], { type: "application/x-subrip;charset=utf-8" });
+    triggerBrowserDownload(blob, state.subsData.srt_filename || "subtitles.srt");
+  });
+
   // Download MP3
   els.audioDownloadForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1469,6 +1861,20 @@
     formData.append("bitrate", els.bitrateSelect.value || "320");
     if (state.audioData.duration) {
       formData.append("duration", String(state.audioData.duration));
+    }
+    const trimStart = els.audioTrimStart.value.trim();
+    const trimEnd = els.audioTrimEnd.value.trim();
+    if (trimStart) formData.append("start_sec", trimStart);
+    if (trimEnd) formData.append("end_sec", trimEnd);
+    const fx = els.audioFxSelect.value || "none";
+    formData.append("audio_fx", fx);
+    if (fx === "custom") {
+      formData.append("speed", String(els.audioSpeedInput.value || "1.0"));
+    }
+    formData.append("auto_lyrics", els.autoLyricsToggle.checked ? "true" : "false");
+    const manualLyrics = els.lyricsTextarea.value.trim();
+    if (manualLyrics) {
+      formData.append("lyrics_text", manualLyrics);
     }
     if (state.customCoverFile) {
       formData.append("cover_file", state.customCoverFile);
@@ -1597,14 +2003,20 @@
     setButtonLoading(els.downloadMp4Btn, true, "Собираем MP4...");
     setStatus(els.videoStatus, "");
 
+    const bodyPayload = {
+      url: state.videoData.source_url || els.urlInput.value.trim(),
+      quality: state.selectedQuality,
+    };
+    const vStart = els.videoTrimStart.value.trim();
+    const vEnd = els.videoTrimEnd.value.trim();
+    if (vStart) bodyPayload.start_sec = vStart;
+    if (vEnd) bodyPayload.end_sec = vEnd;
+
     try {
       const resp = await fetch(apiUrl("/api/jobs/mp4"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: state.videoData.source_url || els.urlInput.value.trim(),
-          quality: state.selectedQuality,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
 
       if (!resp.ok) {
